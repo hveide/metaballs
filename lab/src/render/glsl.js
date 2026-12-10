@@ -38,19 +38,18 @@ uniform int uBackN;
 uniform vec4 uBackA;      // edge blur (world units), fog, merge sharpness, shading softness
 uniform vec2 uBackOff;    // parallax shift of the far layer
 
-float hash12(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-
-// Glow (positive amount) or soft shadow (negative amount) around the blobs.
-// f is a field that reaches 1 at the silhouette and falls off quickly outside it.
+// Glow (positive amount) or soft drop shadow (negative amount) around the blobs.
+// Uses a C-infinity saturating curve so overlapping fields never form a hard clamp plateau.
 vec3 halo(vec3 c, float f) {
-  float g = clamp(f, 0.0, 1.0);
-  c += uHaloCol * max(uMatD.y, 0.0) * g;
-  c *= 1.0 - min(max(-uMatD.y, 0.0) * g, 0.9);
-  return c;
+  float amt = uMatD.y;
+  if (amt == 0.0 || f <= 1e-5) return c;
+  if (amt > 0.0) {
+    float g = 1.0 - exp(-1.35 * f);
+    return c + uHaloCol * amt * g;
+  } else {
+    float g = 1.0 - exp(-0.85 * f);
+    return c * (1.0 - min((-amt) * g, 0.85));
+  }
 }
 
 // Procedural studio for reflections: bright horizon, dimmer overhead, dark
@@ -87,26 +86,30 @@ vec3 shadeEx(vec3 p, vec3 n, vec3 v, float heat, float crease, float soft) {
   else if (uColorMode == 3) m = n.y * 0.5 + 0.5;
   vec3 base = mix(uColA, uColB, clamp(m, 0.0, 1.0));
 
-  // Where blobs join, their gradients disagree and "crease" drops below 1.
-  // Using it as occlusion darkens the seams for free.
-  float ao = mix(1.0, crease * crease, uMatC.y);
+  float ao = mix(1.0, crease, uMatC.y);
 
   float dif = mix(max(ndl, 0.0), ndl * 0.5 + 0.5, uMatA.y);
   vec3 c = base * (0.16 + uMatA.x * dif) * ao;
 
-  c += base * uMatC.z * (0.45 * pow(1.0 - ndv, 1.5) + 0.3 * max(-ndl, 0.0)); // light leaking through
-  c += base * uMatC.w * ndv * ndv;                                             // bright core
-  c += base * uMatC.x * (0.2 + 0.8 * heat);                                    // self-glow
+  float inv = max(1.0 - ndv, 0.0);
+  if (uMatC.z > 0.0) c += base * uMatC.z * (0.45 * pow(inv, 1.5) + 0.3 * max(-ndl, 0.0));
+  if (uMatC.w > 0.0) c += base * uMatC.w * ndv * ndv;
+  if (uMatC.x > 0.0) c += base * uMatC.x * (0.2 + 0.8 * heat);
 
-  float fr = pow(1.0 - ndv, 5.0);
-  vec3 env = envMap(reflect(-v, n), soft) * mix(vec3(1.0), base, uMatB.w);
-  c = mix(c, env * ao, clamp(uMatB.z * mix(0.04 + 0.96 * fr, 1.0, uMatB.w), 0.0, 1.0));
+  if (uMatB.z > 0.0) {
+    float inv2 = inv * inv;
+    float fr = inv2 * inv2 * inv;
+    vec3 env = envMap(reflect(-v, n), soft) * mix(vec3(1.0), base, uMatB.w);
+    c = mix(c, env * ao, clamp(uMatB.z * mix(0.04 + 0.96 * fr, 1.0, uMatB.w), 0.0, 1.0));
+  }
 
-  vec3 hv = normalize(uL + v);
-  float gloss = mix(uMatA.w, min(uMatA.w, 7.0), soft);
-  c += uLightCol * uMatA.z * mix(1.0, 0.4, soft) * pow(max(dot(n, hv), 0.0), gloss) * ao;
-  c += uRimCol * uMatB.x * pow(1.0 - ndv, uMatB.y);
-  c += uMatD.x * (0.5 + 0.5 * cos(6.2831853 * (ndv * 1.3 + vec3(0.0, 0.33, 0.67)))) * (0.25 + 0.75 * (1.0 - ndv));
+  if (uMatA.z > 0.0) {
+    vec3 hv = normalize(uL + v);
+    float gloss = mix(uMatA.w, min(uMatA.w, 7.0), soft);
+    c += uLightCol * uMatA.z * mix(1.0, 0.4, soft) * pow(max(dot(n, hv), 0.0), gloss) * ao;
+  }
+  if (uMatB.x > 0.0) c += uRimCol * uMatB.x * pow(inv, uMatB.y);
+  if (uMatD.x > 0.0) c += uMatD.x * (0.5 + 0.5 * cos(6.2831853 * (ndv * 1.3 + vec3(0.0, 0.33, 0.67)))) * (0.25 + 0.75 * inv);
   return c;
 }
 
@@ -115,10 +118,8 @@ vec3 shade(vec3 p, vec3 n, vec3 v, float heat, float crease) {
 }
 
 // The far layer: up to three massive blobs behind everything else, drawn out
-// of focus. Nothing is actually blurred. The silhouette is a smooth union of
-// discs with a wide soft edge, and the shading uses a flattened sphere normal
-// and softened lights, which is what a defocused sphere looks like. That
-// keeps it to a few operations per pixel and no extra render pass.
+// of focus with a smooth hyperboloid normal (no clamp ring at l == r) and
+// quintic C2 blur falloff.
 vec3 farLayer(vec3 base, vec2 w) {
   vec2 q = w - uBackOff;
   float k = uBackA.z;
@@ -126,45 +127,60 @@ vec3 farLayer(vec3 base, vec2 w) {
   float hs = 0.0;
   vec3 ns = vec3(0.0);
   float flat_ = 1.0 - 0.16 * uBackA.w;
+  float softK = 0.24 + 0.62 * uBackA.w;
   for (int i = 0; i < 3; i++) {
     if (i >= uBackN) break;
     vec4 b = uBack[i];
     vec2 d = q - b.xy;
-    float l = length(d);
+    float r2 = dot(d, d);
+    float l = sqrt(r2);
     float wt = exp(-k * (l - b.z));
-    float m = min(l / b.z, 1.0);
-    ns += wt * vec3(d / max(l, 1e-4) * m, sqrt(max(1.0 - flat_ * m * m, 0.0)));
+    float invH = inversesqrt(r2 + b.z * b.z * softK);
+    float m2 = r2 * invH * invH;
+    ns += wt * vec3(d * invH, sqrt(max(1.0 - flat_ * m2, 0.04)));
     hs += wt * b.w;
     e += wt;
   }
   e = max(e, 1e-30);
   float sd = -log(e) / k;
-  float a = 1.0 - smoothstep(-uBackA.x, uBackA.x, sd);
-  if (a < 0.004) return base;
+  float blur = uBackA.x;
+  float u = clamp((sd + blur) / (2.0 * blur), 0.0, 1.0);
+  float a = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+  if (a < 0.002) return base;
   vec3 n = normalize(ns);
   vec3 c = shadeEx(vec3(q, -1.0), n, vec3(0.0, 0.0, 1.0), hs / e, 1.0, uBackA.w);
-  // Extra falloff from the lit side to the far side. Soft materials would
-  // otherwise leave something this large looking like a flat disc.
   c *= 0.64 + 0.36 * smoothstep(-0.35, 0.85, dot(n, uL));
-  return mix(base, mix(c, base, uBackA.y), a); // fog: fade toward the background with distance
+  return mix(base, mix(c, base, uBackA.y), a);
 }
 
 vec3 bg(vec2 w) {
   float t = clamp(w.y / uExt.y * 0.5 + 0.5, 0.0, 1.0);
   vec3 c = mix(uBgBot, uBgTop, t * t * (3.0 - 2.0 * t));
-  c += uHaloCol * uMatD.z * 0.6 * exp(-(w.y + uExt.y) * 1.6);
+  if (uMatD.z > 0.0) c += uHaloCol * uMatD.z * 0.6 * exp(-(w.y + uExt.y) * 1.6);
   if (uBackN > 0) c = farLayer(c, w);
-  vec2 q = w / uExt;
-  c *= 1.0 - uMatD.w * 0.45 * dot(q, q);
+  if (uMatD.w > 0.0) {
+    vec2 q = w / uExt;
+    c *= 1.0 - uMatD.w * 0.45 * dot(q, q);
+  }
   return c;
 }
 
-// Colours are kept squared ("linear enough") while shading; sqrt brings them
-// back. A little dither hides banding in the dark gradients.
+vec3 softClip(vec3 c) {
+  float t = 0.82;
+  float s = 1.0 - t;
+  vec3 ex = max(c - vec3(t), vec3(0.0));
+  vec3 mapped = vec3(t) + (s * ex) / (vec3(s) + ex);
+  return min(c, mapped);
+}
+
+// Colours are kept squared ("linear enough") while shading; soft-shoulder
+// highlight rolloff + sqrt brings them back, and Interleaved Gradient Noise
+// dithering hides 8-bit banding in dark gradients.
 vec4 finish(vec3 c) {
-  c = sqrt(clamp(c, 0.0, 1.0));
-  c += (hash12(gl_FragCoord.xy) - 0.5) / 255.0;
-  return vec4(c, 1.0);
+  vec3 o = sqrt(softClip(max(c, vec3(0.0))));
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  o = clamp(o + (ign - 0.5) / 255.0, 0.0, 1.0);
+  return vec4(o, 1.0);
 }
 `;
 

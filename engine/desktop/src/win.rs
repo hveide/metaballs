@@ -12,7 +12,7 @@
 
 use crate::config::{self, Config};
 use crate::info;
-use crate::runner::{target_fps, Engine, Output, Shown};
+use crate::runner::{stabilize_dt, target_fps, Engine, Output, Shown};
 use metaballs_render::Gpu;
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
@@ -22,9 +22,10 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
+use windows_sys::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWM_TIMING_INFO};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Registry::*;
@@ -140,13 +141,21 @@ unsafe fn find_host() -> Option<Host> {
 struct Monitor {
     rect: RECT,
     scale: f32,
+    primary: bool,
 }
 
 unsafe extern "system" fn collect_monitor(mon: HMONITOR, _dc: HDC, rect: *mut RECT, lparam: LPARAM) -> BOOL {
     let list = &mut *(lparam as *mut Vec<Monitor>);
     let (mut dx, mut dy) = (96u32, 96u32);
     GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-    list.push(Monitor { rect: *rect, scale: dx as f32 / 96.0 });
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let (r, primary) = if GetMonitorInfoW(mon, &mut info) != 0 {
+        (info.rcMonitor, info.dwFlags & MONITORINFOF_PRIMARY != 0)
+    } else {
+        (*rect, (*rect).left == 0 && (*rect).top == 0)
+    };
+    list.push(Monitor { rect: r, scale: dx as f32 / 96.0, primary });
     1
 }
 
@@ -312,6 +321,12 @@ unsafe extern "system" fn check_cover(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if ex & WS_EX_TRANSPARENT != 0 || ex & WS_EX_TOOLWINDOW != 0 {
         return 1; // click-through overlays and tool windows do not count
     }
+    if ex & WS_EX_LAYERED != 0 {
+        let (mut alpha, mut flags) = (255u8, 0u32);
+        if GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) != 0 && (flags & LWA_ALPHA != 0) && alpha < 16 {
+            return 1; // invisible layered overlays do not hide the desktop
+        }
+    }
     // Store apps keep hidden "cloaked" windows around.
     let mut cloaked = 0u32;
     DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &mut cloaked as *mut u32 as *mut c_void, 4);
@@ -476,9 +491,14 @@ unsafe fn create_windows(host: &Host, hinstance: HINSTANCE, primary_only: bool) 
         return out;
     }
     let layered = std::env::var("METABALLS_ATTACH").as_deref() == Ok("layered");
+    // Chain windows behind SHELLDLL_DefView so every monitor's wallpaper sits
+    // below the desktop icons; then place Windows' static wallpaper WorkerW
+    // behind the last wallpaper window once, after the loop. (Placing
+    // static_wallpaper inside the loop moved it in front of earlier monitors
+    // on Windows 11 24H2+, leaving only the last monitor visible.)
+    let mut after = if host.def_view.is_null() { HWND_TOP } else { host.def_view };
     for m in monitors() {
-        // The main monitor is the one at the origin of the desktop.
-        if primary_only && (m.rect.left != 0 || m.rect.top != 0) {
+        if primary_only && !m.primary {
             continue;
         }
         let (w, h) = (m.rect.right - m.rect.left, m.rect.bottom - m.rect.top);
@@ -495,12 +515,22 @@ unsafe fn create_windows(host: &Host, hinstance: HINSTANCE, primary_only: bool) 
         // origin is the top-left of the whole desktop.
         let mut pts = [POINT { x: m.rect.left, y: m.rect.top }];
         MapWindowPoints(null_mut(), host.parent, pts.as_mut_ptr(), 1);
-        let after = if host.def_view.is_null() { HWND_TOP } else { host.def_view };
         SetWindowPos(hwnd, after, pts[0].x, pts[0].y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if !host.static_wallpaper.is_null() {
-            SetWindowPos(host.static_wallpaper, hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        info!(
+            "attached monitor {}x{} screen ({},{}) -> parent ({},{}){}",
+            w,
+            h,
+            m.rect.left,
+            m.rect.top,
+            pts[0].x,
+            pts[0].y,
+            if m.primary { " [primary]" } else { "" }
+        );
+        after = hwnd;
         out.push((hwnd, m.rect, m.scale));
+    }
+    if !host.static_wallpaper.is_null() && !out.is_empty() {
+        SetWindowPos(host.static_wallpaper, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     out
 }
@@ -546,6 +576,27 @@ unsafe fn write_status(cfg_dir: &std::path::Path, engine: &Engine, screens: &[Sc
     if std::fs::write(&tmp, v.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, cfg_dir.join("status.json"));
     }
+}
+
+/// DWM composition VBlank timing in our `start`-relative clock: returns
+/// `(vblank_seconds, refresh_period_seconds)` when available.
+unsafe fn dwm_vblank(now: f64, qpc_freq: f64) -> Option<(f64, f64)> {
+    if qpc_freq <= 0.0 {
+        return None;
+    }
+    let mut info: DWM_TIMING_INFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
+    if DwmGetCompositionTimingInfo(null_mut(), &mut info) != 0 || info.qpcRefreshPeriod == 0 {
+        return None;
+    }
+    let mut cur_qpc = 0i64;
+    QueryPerformanceCounter(&mut cur_qpc);
+    let refresh = info.qpcRefreshPeriod as f64 / qpc_freq;
+    if !(0.001..=0.05).contains(&refresh) {
+        return None;
+    }
+    let offset = (info.qpcVBlank as i64 - cur_qpc) as f64 / qpc_freq;
+    Some((now + offset, refresh))
 }
 
 /// Run as the wallpaper (`window` false) or in an ordinary window.
@@ -635,6 +686,9 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
 
     // Sleeps to the exact frame time without raising the system timer rate.
     let timer = CreateWaitableTimerExW(null(), null(), 0x2 /* high resolution */, 0x1F0003 /* all access */);
+    let mut qpc_freq_raw = 0i64;
+    QueryPerformanceFrequency(&mut qpc_freq_raw);
+    let qpc_freq = qpc_freq_raw as f64;
 
     let start = Instant::now();
     let mut next_frame = 0.0f64;
@@ -702,8 +756,97 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
             screens = make_screens(&engine, windows, surfaces, &cfg);
         }
 
-        // Slow checks, twice a second.
-        if now - last_poll >= 0.5 {
+        // Render due frames BEFORE slow polling / disk I/O so EnumWindows or
+        // status writes never delay a frame past its VBlank window.
+        let mut rendered = false;
+        if state == "running" {
+            if now >= next_frame {
+                let raw_dt = now - last_frame;
+                last_frame = now;
+
+                // The desktop gets no mouse messages of its own (the icon view
+                // takes them), so ask where the cursor is.
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let own = if window { screens[0].hwnd } else { null_mut() };
+                let on_desktop = over_desktop(pt, own);
+                let down = GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0;
+                let mut idle = f64::MAX;
+                for s in &mut screens {
+                    let r = &s.rect;
+                    let inside = on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                    let pointer = &mut s.output.scene.pointer;
+                    if inside {
+                        let nx = (pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32 * 2.0 - 1.0;
+                        let ny = 1.0 - (pt.y - r.top) as f32 / (r.bottom - r.top).max(1) as f32 * 2.0;
+                        if down && !s.was_down {
+                            pointer.press(nx, ny, now);
+                        } else {
+                            pointer.moved(nx, ny, now);
+                        }
+                    } else {
+                        pointer.leave();
+                    }
+                    if !down && s.was_down {
+                        pointer.release(now, false);
+                    }
+                    s.was_down = down && (inside || s.was_down);
+                    idle = idle.min(pointer.idle(now));
+                }
+
+                fps = target_fps(&cfg.state.params, idle, power.on_battery, engine.gpu.software);
+                let dt = stabilize_dt(raw_dt, fps);
+                for s in &mut screens {
+                    if s.covered {
+                        s.failing_since = None;
+                        continue;
+                    }
+                    match s.output.frame(&mut engine, &cfg.state.params, dt, now, fps) {
+                        Shown::Failed => {
+                            // Frames that keep failing mean the window or its swapchain
+                            // is broken: build them again, at most once a minute.
+                            let since = *s.failing_since.get_or_insert(now);
+                            if now - since > 10.0 && now - last_recovery > 60.0 {
+                                info!("no frame shown for {:.0} s", now - since);
+                                last_recovery = now;
+                                REATTACH.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        _ => s.failing_since = None,
+                    }
+                }
+                rendered = true;
+
+                // Deadline-based pacing, phase-locked to DWM VBlank when the
+                // target frame interval divides the display refresh (e.g. 30/60
+                // fps on 59.94/60/120/180/240 Hz) so frames never beat against
+                // scanout.
+                let interval = 1.0 / fps as f64;
+                if let Some((vblank, refresh)) = dwm_vblank(now, qpc_freq) {
+                    let k = (interval / refresh).round().max(1.0);
+                    let cadence = k * refresh;
+                    if (cadence - interval).abs() <= interval * 0.035 {
+                        let lead = (refresh * 0.25).clamp(0.002, 0.004);
+                        let anchor = vblank - lead;
+                        let base = if now - next_frame > cadence { now + cadence } else { next_frame + cadence };
+                        let phase = ((base - anchor) / refresh).round();
+                        let snapped = anchor + phase * refresh;
+                        next_frame = if snapped <= now + cadence * 0.4 { snapped + cadence } else { snapped };
+                    } else {
+                        next_frame = if now - next_frame > interval { now + interval } else { next_frame + interval };
+                    }
+                } else {
+                    next_frame = if now - next_frame > interval { now + interval } else { next_frame + interval };
+                }
+            }
+        } else {
+            last_frame = now;
+            next_frame = now;
+        }
+
+        // Slow checks, twice a second (runs in the slack after presenting a frame,
+        // or immediately when paused/idle).
+        if (rendered || state != "running") && now - last_poll >= 0.5 {
             last_poll = now;
             if let Some(new) = watcher.poll() {
                 let old = std::mem::replace(&mut cfg, new);
@@ -759,79 +902,24 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
             state = new_state;
             info!("state: {state}");
             last_status = -10.0;
-        }
-
-        let mut wait = 0.5f64;
-        if state == "running" {
-            if now >= next_frame {
-                let dt = (now - last_frame).clamp(0.0, 0.1) as f32;
-                last_frame = now;
-
-                // The desktop gets no mouse messages of its own (the icon view
-                // takes them), so ask where the cursor is.
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                let own = if window { screens[0].hwnd } else { null_mut() };
-                let on_desktop = over_desktop(pt, own);
-                let down = GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0;
-                let mut idle = f64::MAX;
-                for s in &mut screens {
-                    let r = &s.rect;
-                    let inside = on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
-                    let pointer = &mut s.output.scene.pointer;
-                    if inside {
-                        let nx = (pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32 * 2.0 - 1.0;
-                        let ny = 1.0 - (pt.y - r.top) as f32 / (r.bottom - r.top).max(1) as f32 * 2.0;
-                        if down && !s.was_down {
-                            pointer.press(nx, ny, now);
-                        } else {
-                            pointer.moved(nx, ny, now);
-                        }
-                    } else {
-                        pointer.leave();
-                    }
-                    if !down && s.was_down {
-                        pointer.release(now, false);
-                    }
-                    s.was_down = down && (inside || s.was_down);
-                    idle = idle.min(pointer.idle(now));
-                }
-
-                fps = target_fps(&cfg.state.params, idle, power.on_battery, engine.gpu.software);
-                for s in &mut screens {
-                    if s.covered {
-                        s.failing_since = None;
-                        continue;
-                    }
-                    match s.output.frame(&mut engine, &cfg.state.params, dt, now, fps) {
-                        Shown::Failed => {
-                            // Frames that keep failing mean the window or its swapchain
-                            // is broken: build them again, at most once a minute.
-                            let since = *s.failing_since.get_or_insert(now);
-                            if now - since > 10.0 && now - last_recovery > 60.0 {
-                                info!("no frame shown for {:.0} s", now - since);
-                                last_recovery = now;
-                                REATTACH.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        _ => s.failing_since = None,
-                    }
-                }
-                // Deadline-based: a late frame does not push the following ones back.
-                let interval = 1.0 / fps as f64;
-                next_frame = if now - next_frame > interval { now + interval } else { next_frame + interval };
+            if state == "running" {
+                let t = start.elapsed().as_secs_f64();
+                last_frame = t;
+                next_frame = t;
             }
-            wait = (next_frame - start.elapsed().as_secs_f64()).clamp(0.0, 0.5);
-        } else {
-            last_frame = now;
-            next_frame = now;
         }
 
         // Once a second while the settings window is open to read it, rarely otherwise.
-        if now - last_status >= if settings_open { 1.0 } else { 5.0 } {
+        if (rendered || state != "running") && now - last_status >= if settings_open { 1.0 } else { 5.0 } {
             last_status = now;
             write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter);
         }
+
+        let wait = if state == "running" {
+            (next_frame - start.elapsed().as_secs_f64()).clamp(0.0, 0.5)
+        } else {
+            0.5
+        };
 
         if wait > 0.0005 {
             if !timer.is_null() {

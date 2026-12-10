@@ -239,7 +239,8 @@ impl App {
         let idle = pointer.idle(now);
 
         let p = &self.cfg.state.params;
-        let dt = (now - self.last_frame).clamp(0.0, 0.1) as f32;
+        let fps = target_fps(p, idle, false, self.software);
+        let dt = crate::runner::stabilize_dt(now - self.last_frame, fps);
         self.last_frame = now;
         self.scene.advance(dt, now, p);
         let preview = self.preview.as_ref().expect("created above");
@@ -248,8 +249,11 @@ impl App {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         ui.painter().image(preview.id, rect, uv, egui::Color32::WHITE);
 
-        let fps = target_fps(p, idle, false, self.software);
-        ui.ctx().request_repaint_after(Duration::from_secs_f32(1.0 / fps));
+        if fps >= 55.0 {
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_secs_f32(1.0 / fps));
+        }
     }
 
     // ------------------------------------------------------------ controls

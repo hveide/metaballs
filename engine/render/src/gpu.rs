@@ -54,10 +54,14 @@ impl Gpu {
                 Err(second) => return Err(format!("no usable GPU: {first}; software fallback: {second}")),
             },
         };
+        let mut required_features = wgpu::Features::empty();
+        if !software && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("metaballs"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()

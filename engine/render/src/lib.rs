@@ -2,9 +2,9 @@
 //!
 //! One `Renderer` holds the pipelines for a device. Each output (a monitor, a
 //! preview pane, a snapshot) has a `View` with its own uniforms and off-screen
-//! targets. A frame is drawn at a reduced internal resolution and scaled up to
-//! the output with one cheap pass, which is where most of the power saving
-//! comes from.
+//! targets. A frame is drawn in linear HDR (`Rgba16Float`) at a reduced internal
+//! resolution and scaled up to the output in one pass with Catmull-Rom filtering,
+//! gentle highlight rolloff, and native-resolution dithering.
 //!
 //! The shaders in `shaders/` are ports of the lab's GLSL; see the comments
 //! there for how each renderer works.
@@ -12,12 +12,14 @@
 use metaballs_core::scene::{MAX_BALLS, MAX_PARTICLES};
 use metaballs_core::{EngineKind, Frame, Params};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 mod gpu;
 pub use gpu::Gpu;
 
 const FIELD_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Bytes per splat instance: x, y, z, radius, heat.
 const INSTANCE_SIZE: u64 = 20;
 /// Depth relief of the splat renderer: sharpness of the soft-max over particle
@@ -25,6 +27,11 @@ const INSTANCE_SIZE: u64 = 20;
 const SPLAT_KZ: f32 = 8.0;
 const SPLAT_Z_AMOUNT: f32 = 0.4;
 const SPLAT_BULGE: f32 = 2.2;
+
+const TIMER_IDLE: u8 = 0;
+const TIMER_PENDING: u8 = 1;
+const TIMER_READY: u8 = 2;
+const TIMER_FAILED: u8 = 3;
 
 /// Mirrors `Globals` in shaders/common.wgsl.
 #[repr(C)]
@@ -59,7 +66,17 @@ struct Globals {
     e2: [f32; 4],
     post: [f32; 4],
     balls: [[f32; 4]; MAX_BALLS],
+    /// x = heat, y = support radius R, z = 1/R^2, w = 1/R^3
     heat: [[f32; 4]; MAX_BALLS],
+}
+
+/// Mirrors `PresentParams` in shaders/blit.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PresentParams {
+    res: [f32; 2],
+    brightness: f32,
+    upscale: f32,
 }
 
 fn v4(c: [f32; 3]) -> [f32; 4] {
@@ -96,14 +113,26 @@ struct FieldTarget {
     bind: wgpu::BindGroup,
 }
 
+/// Non-blocking hardware GPU timer using `TIMESTAMP_QUERY`. Never stalls the pipeline.
+struct GpuTimer {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    period_ns: f64,
+    state: Arc<AtomicU8>,
+}
+
 /// Per-output GPU state.
 pub struct View {
     globals: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
+    present_buf: wgpu::Buffer,
+    present_bind: wgpu::BindGroup,
     instances: wgpu::Buffer,
     instance_data: Vec<f32>,
     scene: Option<SceneTarget>,
     field: Option<FieldTarget>,
+    timer: Option<GpuTimer>,
 }
 
 impl View {
@@ -111,14 +140,20 @@ impl View {
     pub fn internal_size(&self) -> (u32, u32) {
         self.scene.as_ref().map(|s| (s.w, s.h)).unwrap_or((0, 0))
     }
+
+    /// True if this view can measure GPU time without blocking the pipeline.
+    pub fn has_gpu_timer(&self) -> bool {
+        self.timer.is_some()
+    }
 }
 
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     globals_layout: wgpu::BindGroupLayout,
+    present_params_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
-    blit_layout: wgpu::PipelineLayout,
+    present_layout: wgpu::PipelineLayout,
     blit_shader: wgpu::ShaderModule,
     raymarch: wgpu::RenderPipeline,
     slab: wgpu::RenderPipeline,
@@ -164,6 +199,19 @@ impl Renderer {
                 count: None,
             }],
         });
+        let present_params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("present params"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<PresentParams>() as u64),
+                },
+                count: None,
+            }],
+        });
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture"),
             entries: &[
@@ -195,7 +243,8 @@ impl Renderer {
         };
         let scene_layout = layout("scene", &[Some(&globals_layout)]);
         let compose_layout = layout("compose", &[Some(&globals_layout), Some(&tex_layout)]);
-        let blit_layout = layout("blit", &[Some(&tex_layout)]);
+        let mip_layout = layout("mip", &[Some(&tex_layout)]);
+        let present_layout = layout("present", &[Some(&tex_layout), Some(&present_params_layout)]);
 
         // A full-screen pass: one triangle, no vertex buffers, no blending.
         let fullscreen = |label: &str,
@@ -230,7 +279,7 @@ impl Renderer {
         let raymarch = fullscreen("raymarch", &scene_layout, &raymarch_shader, "vs_full", "fs_main", SCENE_FORMAT);
         let slab = fullscreen("slab", &scene_layout, &slab_shader, "vs_full", "fs_main", SCENE_FORMAT);
         let splat_compose = fullscreen("splat compose", &compose_layout, &splat_shader, "vs_full", "fs_compose", SCENE_FORMAT);
-        let mip = fullscreen("mip", &blit_layout, &blit_shader, "vs_blit", "fs_blit", FIELD_FORMAT);
+        let mip = fullscreen("mip", &mip_layout, &blit_shader, "vs_blit", "fs_mip", FIELD_FORMAT);
 
         let additive = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -283,8 +332,9 @@ impl Renderer {
             device: device.clone(),
             queue: queue.clone(),
             globals_layout,
+            present_params_layout,
             tex_layout,
-            blit_layout,
+            present_layout,
             blit_shader,
             raymarch,
             slab,
@@ -309,13 +359,85 @@ impl Renderer {
             layout: &self.globals_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
         });
+        let present_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present params"),
+            size: std::mem::size_of::<PresentParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let present_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present params"),
+            layout: &self.present_params_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: present_buf.as_entire_binding() }],
+        });
         let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splat instances"),
             size: MAX_PARTICLES as u64 * INSTANCE_SIZE,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        View { globals, globals_bind, instances, instance_data: vec![0.0; MAX_PARTICLES * 5], scene: None, field: None }
+        let timer = if self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let queries = self.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("frame timer"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            });
+            let resolve = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("timer resolve"),
+                size: 16,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("timer readback"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            Some(GpuTimer {
+                queries,
+                resolve,
+                readback,
+                period_ns: f64::from(self.queue.get_timestamp_period()),
+                state: Arc::new(AtomicU8::new(TIMER_IDLE)),
+            })
+        } else {
+            None
+        };
+        View {
+            globals,
+            globals_bind,
+            present_buf,
+            present_bind,
+            instances,
+            instance_data: vec![0.0; MAX_PARTICLES * 5],
+            scene: None,
+            field: None,
+            timer,
+        }
+    }
+
+    /// Non-blocking check for a finished hardware GPU timestamp probe.
+    pub fn poll_gpu_ms(&self, view: &mut View) -> Option<f32> {
+        let timer = view.timer.as_mut()?;
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        match timer.state.load(Ordering::Acquire) {
+            TIMER_READY => {
+                let ms = timer.readback.get_mapped_range(..).ok().map(|data| {
+                    let ticks: &[u64] = bytemuck::cast_slice(&data);
+                    let dt = ticks[1].saturating_sub(ticks[0]);
+                    (dt as f64 * timer.period_ns * 1e-6) as f32
+                });
+                timer.readback.unmap();
+                timer.state.store(TIMER_IDLE, Ordering::Release);
+                ms
+            }
+            TIMER_FAILED => {
+                timer.state.store(TIMER_IDLE, Ordering::Release);
+                None
+            }
+            _ => None,
+        }
     }
 
     fn tex_bind(&self, view: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
@@ -383,10 +505,10 @@ impl Renderer {
         if self.present.contains_key(&format) {
             return;
         }
-        let fs = if format.is_srgb() { "fs_blit_srgb" } else { "fs_blit" };
+        let fs = if format.is_srgb() { "fs_present_srgb" } else { "fs_present" };
         let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("present"),
-            layout: Some(&self.blit_layout),
+            layout: Some(&self.present_layout),
             vertex: wgpu::VertexState {
                 module: &self.blit_shader,
                 entry_point: Some("vs_blit"),
@@ -408,7 +530,7 @@ impl Renderer {
         self.present.insert(format, pipeline);
     }
 
-    fn globals(frame: &Frame, p: &Params, w: u32, h: u32) -> Globals {
+    fn globals(frame: &Frame, p: &Params, w: u32, h: u32, alpha: f32) -> Globals {
         let d = &frame.derived;
         let px = 2.0 * frame.ay / h as f32;
         let n = frame.n.min(MAX_BALLS);
@@ -441,7 +563,11 @@ impl Renderer {
         g.count = n as u32;
         g.balls[..n].copy_from_slice(&frame.pos[..n]);
         for i in 0..n {
-            g.heat[i][0] = frame.heat[i];
+            let r = frame.pos[i][3].max(1e-4);
+            let big_r = r * alpha;
+            let inv_r2 = 1.0 / (big_r * big_r);
+            let inv_r3 = inv_r2 / big_r;
+            g.heat[i] = [frame.heat[i], big_r, inv_r2, inv_r3];
         }
         g
     }
@@ -456,60 +582,110 @@ impl Renderer {
         target: &wgpu::TextureView,
         target_format: wgpu::TextureFormat,
     ) {
+        self.render_ex(view, frame, p, internal, target, target_format, false);
+    }
+
+    /// Draw one frame, optionally recording non-blocking GPU timestamp queries
+    /// when `measure` is true and the view's timer is idle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_ex(
+        &mut self,
+        view: &mut View,
+        frame: &Frame,
+        p: &Params,
+        internal: (u32, u32),
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        measure: bool,
+    ) {
         let (w, h) = (internal.0.max(1), internal.1.max(1));
         self.ensure_scene(view, w, h);
         self.present_pipeline(target_format);
 
+        let target_size = target.texture().size();
+        let upscale = if target_size.width > w || target_size.height > h { 1.0 } else { 0.0 };
+
         let engine = p.effective_engine();
-        let mut g = Self::globals(frame, p, w, h);
+        let blend = p.blend.clamp(0.0, 1.0);
+        // Support radius multiplier shared by Raymarch and Slab (Wyvill cubic field):
+        // blend 0 -> 1.32 (crisp spheres with small smooth fillet)
+        // blend 0.55 -> 1.94 (volume-conserving liquid necks)
+        // blend 1.0 -> 2.45 (long stretchy necks without global cluster bloat)
+        let alpha = 1.32 + 1.13 * blend;
+        let t_cbrt = 1.0 - 1.0 / (alpha * alpha);
+        let thresh = t_cbrt * t_cbrt * t_cbrt;
+        let g_lone = (1.0 - (1.42 * 1.42) / (alpha * alpha)).max(0.0);
+        let f_lone = g_lone * g_lone * g_lone;
+
+        let mut g = Self::globals(frame, p, w, h, alpha);
         let mut field_levels = 0usize;
         match engine {
             EngineKind::Raymarch => {
-                // Merge 0 is nearly a hard union, 1 is very gooey. Many overlapping
-                // balls swell the union by ln(n)/k, so lumpy clusters want a low merge value.
-                // k is per world unit, so a magnified scene needs it scaled to look the same.
                 let zoom = frame.view_scale.max(0.01);
-                let k = 40.0 * 0.1f32.powf(p.blend) / zoom;
-                let margin = (g.count.clamp(1, 8) as f32).ln() / k + 0.02 * zoom;
-                g.e0 = [k, margin, p.cam_dist, 0.0];
+                g.e0 = [thresh, t_cbrt, p.cam_dist, alpha];
+                g.e1 = [zoom, f_lone, 0.0, 0.0];
                 g.steps = p.steps.max(1.0) as u32;
             }
             EngineKind::Slab => {
-                // Merge widens each ball's reach (1.7 to 3.2 radii) and softens its falloff.
-                g.e0 = [1.0 - p.blend, 0.35 - 0.25 * p.blend, 0.0, 0.0];
+                let zoom = frame.view_scale.max(0.01);
+                g.e0 = [thresh, t_cbrt, 0.0, alpha];
+                g.e1 = [zoom, f_lone, 0.0, 0.0];
                 g.steps = if p.steps >= 28.0 { 3 } else { 2 };
             }
             EngineKind::Splat => {
                 let tw = ((w as f32 * p.field_scale).round() as u32).max(16);
                 let th = ((h as f32 * p.field_scale).round() as u32).max(16);
                 self.ensure_field(view, tw, th);
-                let s = 1.3 + p.blend; // sprite radius / ball radius; larger = gooier
-                let thresh = (1.0 - 1.0 / (s * s)).powi(3); // density where a lone ball has exactly its radius
+                let s = 1.3 + blend; // sprite radius / ball radius; larger = gooier
+                let s_thresh = (1.0 - 1.0 / (s * s)).powi(3); // density where a lone ball has exactly its radius
                 let tex_world = 2.0 * frame.ay / th as f32;
                 let top = view.field.as_ref().map(|f| f.levels.len() - 1).unwrap_or(0);
                 // Blur over roughly a quarter of the short screen side.
                 let zoom = frame.view_scale.max(0.01);
                 let lod = (0.22 * zoom / tex_world).log2().clamp(0.0, top as f32);
                 field_levels = lod.ceil() as usize;
-                g.e0 = [0.0, 0.0, tex_world, thresh];
-                g.e1 = [SPLAT_KZ / zoom, SPLAT_Z_AMOUNT, 0.0, lod];
+                g.e0 = [tw as f32, th as f32, tex_world, s_thresh];
+                g.e1 = [SPLAT_KZ / zoom, SPLAT_Z_AMOUNT, zoom, lod];
                 g.e2 = [SPLAT_BULGE, s, 0.0, 0.0];
             }
         }
+        let pp = PresentParams { res: [w as f32, h as f32], brightness: frame.derived.brightness, upscale };
         self.queue.write_buffer(&view.globals, 0, bytemuck::bytes_of(&g));
+        self.queue.write_buffer(&view.present_buf, 0, bytemuck::bytes_of(&pp));
+
+        let do_time = measure && view.timer.as_ref().is_some_and(|t| t.state.load(Ordering::Acquire) == TIMER_IDLE);
+        let queries = do_time.then(|| &view.timer.as_ref().unwrap().queries);
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        let pass = |enc: &mut wgpu::CommandEncoder, label: &'static str, target: &wgpu::TextureView| -> wgpu::RenderPass<'static> {
+        let pass = |enc: &mut wgpu::CommandEncoder,
+                    label: &'static str,
+                    target: &wgpu::TextureView,
+                    clear: bool,
+                    ts_begin: Option<u32>,
+                    ts_end: Option<u32>|
+         -> wgpu::RenderPass<'static> {
+            let load = if clear {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                // Safety: every full-screen pass overwrites 100% of the render target.
+                wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+            };
+            let timestamp_writes = match (queries, ts_begin, ts_end) {
+                (Some(query_set), b, e) if b.is_some() || e.is_some() => {
+                    Some(wgpu::RenderPassTimestampWrites { query_set, beginning_of_pass_write_index: b, end_of_pass_write_index: e })
+                }
+                _ => None,
+            };
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             })
@@ -528,7 +704,7 @@ impl Renderer {
                 self.queue.write_buffer(&view.instances, 0, bytemuck::cast_slice(&view.instance_data[..n * 5]));
             }
             {
-                let mut rp = pass(&mut enc, "splat field", &field.levels[0]);
+                let mut rp = pass(&mut enc, "splat field", &field.levels[0], true, Some(0), None);
                 if n > 0 {
                     rp.set_pipeline(&self.splat_field);
                     rp.set_bind_group(0, &view.globals_bind, &[]);
@@ -538,29 +714,43 @@ impl Renderer {
             }
             // The field is small, so its mip chain is cheap; it stands in for a wide blur.
             for l in 1..=field_levels.min(field.levels.len() - 1) {
-                let mut rp = pass(&mut enc, "field mip", &field.levels[l]);
+                let mut rp = pass(&mut enc, "field mip", &field.levels[l], false, None, None);
                 rp.set_pipeline(&self.mip);
                 rp.set_bind_group(0, &field.level_binds[l - 1], &[]);
                 rp.draw(0..3, 0..1);
             }
-            let mut rp = pass(&mut enc, "splat compose", &scene.view);
+            let mut rp = pass(&mut enc, "splat compose", &scene.view, false, None, None);
             rp.set_pipeline(&self.splat_compose);
             rp.set_bind_group(0, &view.globals_bind, &[]);
             rp.set_bind_group(1, &field.bind, &[]);
             rp.draw(0..3, 0..1);
         } else {
-            let mut rp = pass(&mut enc, "scene", &scene.view);
+            let mut rp = pass(&mut enc, "scene", &scene.view, false, Some(0), None);
             rp.set_pipeline(if engine == EngineKind::Raymarch { &self.raymarch } else { &self.slab });
             rp.set_bind_group(0, &view.globals_bind, &[]);
             rp.draw(0..3, 0..1);
         }
         {
-            let mut rp = pass(&mut enc, "present", target);
+            let mut rp = pass(&mut enc, "present", target, false, None, Some(1));
             rp.set_pipeline(&self.present[&target_format]);
             rp.set_bind_group(0, &scene.bind, &[]);
+            rp.set_bind_group(1, &view.present_bind, &[]);
             rp.draw(0..3, 0..1);
         }
+        if do_time {
+            let timer = view.timer.as_ref().unwrap();
+            enc.resolve_query_set(&timer.queries, 0..2, &timer.resolve, 0);
+            enc.copy_buffer_to_buffer(&timer.resolve, 0, &timer.readback, 0, 16);
+        }
         self.queue.submit([enc.finish()]);
+        if do_time {
+            let timer = view.timer.as_ref().unwrap();
+            timer.state.store(TIMER_PENDING, Ordering::Release);
+            let st = timer.state.clone();
+            timer.readback.map_async(wgpu::MapMode::Read, .., move |res| {
+                st.store(if res.is_ok() { TIMER_READY } else { TIMER_FAILED }, Ordering::Release);
+            });
+        }
     }
 
     /// Render a frame and read it back as tightly packed RGBA8, `out` pixels in

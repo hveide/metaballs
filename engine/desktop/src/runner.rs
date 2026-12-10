@@ -33,6 +33,18 @@ pub fn target_fps(p: &Params, idle: f64, on_battery: bool, software: bool) -> f3
     fps.clamp(1.0, 240.0)
 }
 
+/// Stabilize simulation delta time when frames are hitting their target cadence.
+/// OS waitable timers jitter by +/- 1-3 ms even when DWM scans out at exact
+/// VBlanks; feeding raw wakeup jitter into slow metaballs makes motion feel
+/// choppy even at a steady 30/30 or 60/60 fps. Within +/- 40% of the target
+/// interval we step by the exact nominal cadence; outside that band (genuine
+/// lag or resuming from pause) we track real elapsed time.
+pub fn stabilize_dt(raw_dt: f64, fps: f32) -> f32 {
+    let target = 1.0 / f64::from(fps.max(1.0));
+    let dt = if (raw_dt - target).abs() <= target * 0.4 { target } else { raw_dt };
+    dt.clamp(0.0, 0.1) as f32
+}
+
 /// Limits used when a software rasterizer stands in for the GPU. Rendering
 /// then runs on every CPU core, so it gets a low frame rate, a much lower
 /// resolution floor and its own budget.
@@ -80,8 +92,15 @@ impl Output {
             .get_default_config(&engine.gpu.adapter, width.max(1), height.max(1))
             .expect("the surface is supported by the adapter it was created for");
         config.format = format;
-        // Wait for the display's refresh: no tearing and no wasted frames.
-        config.present_mode = wgpu::PresentMode::Fifo;
+        // Prefer Mailbox on hardware GPUs so the timer-paced, multi-monitor loop
+        // never double-waits on VSync or serializes monitor 2 behind monitor 1.
+        // On Windows DWM composites wallpaper windows tear-free at VBlank.
+        config.present_mode = if !engine.gpu.software && caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        config.desired_maximum_frame_latency = 1;
         config.alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) { wgpu::CompositeAlphaMode::Opaque } else { caps.alpha_modes[0] };
         surface.configure(&engine.gpu.device, &config);
 
@@ -151,13 +170,21 @@ impl Output {
         };
         let target = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Once a second, wait for the GPU to finish this frame and time it.
-        // That is the only reliable way to learn the real cost without timer
-        // queries, and one blocking frame a second is not noticeable.
-        let probe = self.last_probe.elapsed().as_secs_f32() >= 1.0;
+        // Collect any finished non-blocking hardware GPU timestamp probe first.
+        if let Some(ms) = engine.renderer.poll_gpu_ms(&mut self.view) {
+            self.gpu_ms = if self.gpu_ms > 0.0 { self.gpu_ms * 0.5 + ms * 0.5 } else { ms };
+            self.last_probe = Instant::now();
+            self.adjust(p, fps);
+        }
+
+        // Hardware GPUs use TIMESTAMP_QUERY (zero pipeline stall); software
+        // rasterizers without timestamp queries fall back to blocking once a second.
+        let want_probe = self.last_probe.elapsed().as_secs_f32() >= 1.0;
+        let has_timer = self.view.has_gpu_timer();
+        let blocking_probe = want_probe && !has_timer;
         let start = Instant::now();
-        engine.renderer.render(&mut self.view, &self.scene.frame, p, internal, &target, self.config.format);
-        if probe {
+        engine.renderer.render_ex(&mut self.view, &self.scene.frame, p, internal, &target, self.config.format, want_probe && has_timer);
+        if blocking_probe {
             let _ = engine.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             self.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
             self.last_probe = Instant::now();
@@ -225,4 +252,24 @@ pub mod log {
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)*) => { $crate::runner::log::write(&format!($($arg)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stabilize_dt_smooths_jitter_and_tracks_lag() {
+        // Steady 30 fps with +/- 3ms wakeup jitter locks to exact 1/30 s.
+        let target30 = 1.0 / 30.0;
+        assert!((stabilize_dt(0.0305, 30.0) - target30 as f32).abs() < 1e-6);
+        assert!((stabilize_dt(0.0365, 30.0) - target30 as f32).abs() < 1e-6);
+        // Steady 60 fps with +/- 2ms wakeup jitter locks to exact 1/60 s.
+        let target60 = 1.0 / 60.0;
+        assert!((stabilize_dt(0.0145, 60.0) - target60 as f32).abs() < 1e-6);
+        assert!((stabilize_dt(0.0185, 60.0) - target60 as f32).abs() < 1e-6);
+        // Genuine lag (missed frame) tracks real elapsed time, clamped at 0.1s.
+        assert!((stabilize_dt(0.066, 30.0) - 0.066).abs() < 1e-6);
+        assert!((stabilize_dt(0.5, 30.0) - 0.1).abs() < 1e-6);
+    }
 }
