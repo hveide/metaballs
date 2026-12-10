@@ -1,0 +1,2263 @@
+{
+ "defaults": {
+  "sim": "lava",
+  "seed": 7,
+  "depth": 0.45,
+  "buoyancy": 0.32,
+  "heatRate": 0.3,
+  "coolRate": 0.3,
+  "drag": 2.2,
+  "cohesion": 0.3,
+  "pool": 1,
+  "wander": 0.05,
+  "driftRange": 0.85,
+  "driftRate": 0.12,
+  "flowScale": 1.5,
+  "flowSpeed": 0.2,
+  "clusterRadius": 0.55,
+  "clusterSpin": 0.25,
+  "clusterCore": 1,
+  "particles": 260,
+  "fluidCohesion": 1,
+  "fluidViscosity": 1,
+  "backCount": 2,
+  "backSize": 0.7,
+  "backBlur": 0.2,
+  "backFog": 0.5,
+  "backSpeed": 0.6,
+  "backDepth": 0.6,
+  "parallax": 0.35,
+  "speed": 1,
+  "count": 9,
+  "size": 0.26,
+  "sizeVar": 0.5,
+  "blend": 0.55,
+  "engine": "raymarch",
+  "camDist": 5,
+  "fieldScale": 0.5,
+  "diffuse": 0.85,
+  "wrap": 0.6,
+  "spec": 0.3,
+  "gloss": 36,
+  "rim": 0.25,
+  "rimPow": 2.5,
+  "env": 0.15,
+  "metal": 0,
+  "emit": 0.3,
+  "ao": 0.7,
+  "sss": 0.6,
+  "glowCore": 0,
+  "irid": 0,
+  "colA": "#e8231a",
+  "colB": "#ffb019",
+  "bgTop": "#12040c",
+  "bgBot": "#2c0a06",
+  "rimCol": "#ffd08a",
+  "lightCol": "#fff1d6",
+  "haloCol": "#ff5a1e",
+  "colorMode": "heat",
+  "halo": 0.35,
+  "lamp": 0.8,
+  "vignette": 0.5,
+  "pointerMode": "heat",
+  "pointerStrength": 1,
+  "pointerRadius": 0.6,
+  "pointerBlob": 0,
+  "lightFollow": 0,
+  "tilt": 0,
+  "tapBurst": 0,
+  "fps": 30,
+  "boostFps": 30,
+  "resScale": 0.5,
+  "maxDpr": 1.5,
+  "steps": 28,
+  "adaptive": true,
+  "gpuBudget": 10,
+  "autoSaver": true,
+  "sizeMul": 1,
+  "countMul": 1,
+  "speedMul": 1,
+  "brightness": 1,
+  "zoom": 1,
+  "panX": 0,
+  "panY": 0,
+  "yaw": 0,
+  "pitch": 0,
+  "roll": 0,
+  "sway": 0,
+  "swaySpeed": 1
+ },
+ "resetKeys": [
+  "sim",
+  "seed",
+  "count",
+  "size",
+  "sizeVar",
+  "particles",
+  "pool",
+  "clusterCore"
+ ],
+ "categories": [
+  {
+   "id": "sim",
+   "label": "Simulation",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "lamp",
+     "name": "Lava lamp",
+     "note": "heat rises, pool below",
+     "p": {
+      "sim": "lava",
+      "pool": 1,
+      "buoyancy": 0.32,
+      "heatRate": 0.3,
+      "coolRate": 0.3,
+      "drag": 2.2,
+      "cohesion": 0.3,
+      "wander": 0.06,
+      "depth": 0.45
+     }
+    },
+    {
+     "id": "lampfree",
+     "name": "Free blobs",
+     "note": "convection, no pool",
+     "p": {
+      "sim": "lava",
+      "pool": 0,
+      "buoyancy": 0.26,
+      "heatRate": 0.3,
+      "coolRate": 0.3,
+      "drag": 2.2,
+      "cohesion": 0.35,
+      "wander": 0.09,
+      "depth": 0.45
+     }
+    },
+    {
+     "id": "drift",
+     "name": "Slow drift",
+     "note": "parametric paths",
+     "p": {
+      "sim": "drift",
+      "driftRange": 0.85,
+      "driftRate": 0.12,
+      "depth": 0.45
+     }
+    },
+    {
+     "id": "orbit",
+     "name": "Tight orbit",
+     "note": "always merging",
+     "p": {
+      "sim": "drift",
+      "driftRange": 0.42,
+      "driftRate": 0.2,
+      "depth": 0.3
+     }
+    },
+    {
+     "id": "flow",
+     "name": "Curl flow",
+     "note": "large lazy swirls",
+     "p": {
+      "sim": "flow",
+      "flowScale": 1.5,
+      "flowSpeed": 0.2,
+      "depth": 0.35
+     }
+    },
+    {
+     "id": "eddies",
+     "name": "Eddies",
+     "note": "smaller, busier swirls",
+     "p": {
+      "sim": "flow",
+      "flowScale": 3,
+      "flowSpeed": 0.28,
+      "depth": 0.35
+     }
+    },
+    {
+     "id": "cluster",
+     "name": "Cluster",
+     "note": "core with satellites",
+     "p": {
+      "sim": "cluster",
+      "clusterRadius": 0.62,
+      "clusterSpin": 0.25,
+      "clusterCore": 1.5
+     }
+    },
+    {
+     "id": "swarm",
+     "name": "Loose swarm",
+     "note": "orbits, no core",
+     "p": {
+      "sim": "cluster",
+      "clusterRadius": 0.9,
+      "clusterSpin": 0.18,
+      "clusterCore": 0
+     }
+    },
+    {
+     "id": "fluid",
+     "name": "Particle fluid",
+     "note": "real splitting, splat only",
+     "p": {
+      "sim": "fluid",
+      "particles": 260,
+      "fluidCohesion": 1,
+      "fluidViscosity": 1,
+      "buoyancy": 0.32,
+      "heatRate": 0.3,
+      "coolRate": 0.3,
+      "drag": 2.2,
+      "depth": 0.45
+     }
+    },
+    {
+     "id": "fluid0",
+     "name": "Zero-g fluid",
+     "note": "cohesion only",
+     "p": {
+      "sim": "fluid",
+      "particles": 300,
+      "fluidCohesion": 0.9,
+      "fluidViscosity": 2,
+      "buoyancy": 0.05,
+      "heatRate": 0.3,
+      "coolRate": 0.3,
+      "drag": 1.4,
+      "depth": 0.45
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "range",
+     "key": "seed",
+     "label": "Seed",
+     "min": 1,
+     "max": 50,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "depth",
+     "label": "Depth",
+     "min": 0,
+     "max": 0.9,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "buoyancy",
+     "label": "Buoyancy",
+     "min": 0,
+     "max": 0.8,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "lava",
+       "fluid"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "heatRate",
+     "label": "Heating",
+     "min": 0.05,
+     "max": 1.5,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "lava",
+       "fluid"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "coolRate",
+     "label": "Cooling",
+     "min": 0.05,
+     "max": 1.5,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "lava",
+       "fluid"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "drag",
+     "label": "Drag",
+     "min": 0.8,
+     "max": 5,
+     "step": 0.05,
+     "when": {
+      "key": "sim",
+      "in": [
+       "lava",
+       "fluid"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "cohesion",
+     "label": "Stickiness",
+     "min": 0,
+     "max": 2,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "lava"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "pool",
+     "label": "Pool",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "lava"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "wander",
+     "label": "Wander",
+     "min": 0,
+     "max": 0.3,
+     "step": 0.005,
+     "when": {
+      "key": "sim",
+      "in": [
+       "lava"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "driftRange",
+     "label": "Range",
+     "min": 0.2,
+     "max": 1,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "drift"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "driftRate",
+     "label": "Rate",
+     "min": 0.03,
+     "max": 0.5,
+     "step": 0.005,
+     "when": {
+      "key": "sim",
+      "in": [
+       "drift"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "flowScale",
+     "label": "Swirl detail",
+     "min": 0.6,
+     "max": 4,
+     "step": 0.05,
+     "when": {
+      "key": "sim",
+      "in": [
+       "flow"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "flowSpeed",
+     "label": "Flow speed",
+     "min": 0.05,
+     "max": 0.6,
+     "step": 0.005,
+     "when": {
+      "key": "sim",
+      "in": [
+       "flow"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "clusterRadius",
+     "label": "Radius",
+     "min": 0.25,
+     "max": 1.2,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "cluster"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "clusterSpin",
+     "label": "Spin",
+     "min": 0.05,
+     "max": 0.8,
+     "step": 0.005,
+     "when": {
+      "key": "sim",
+      "in": [
+       "cluster"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "clusterCore",
+     "label": "Core size",
+     "min": 0,
+     "max": 1.6,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "cluster"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "particles",
+     "label": "Particles",
+     "min": 80,
+     "max": 600,
+     "step": 10,
+     "when": {
+      "key": "sim",
+      "in": [
+       "fluid"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "fluidCohesion",
+     "label": "Surface tension",
+     "min": 0,
+     "max": 1.6,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "fluid"
+      ]
+     }
+    },
+    {
+     "type": "range",
+     "key": "fluidViscosity",
+     "label": "Viscosity",
+     "min": 0,
+     "max": 2.5,
+     "step": 0.01,
+     "when": {
+      "key": "sim",
+      "in": [
+       "fluid"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "scene",
+   "label": "Scene",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "two",
+     "name": "Two giants",
+     "note": "blurred, far behind",
+     "p": {
+      "backCount": 2,
+      "backSize": 0.7,
+      "backBlur": 0.2,
+      "backFog": 0.5,
+      "backSpeed": 0.6,
+      "backDepth": 0.6,
+      "parallax": 0.35
+     }
+    },
+    {
+     "id": "one",
+     "name": "One giant",
+     "note": "a single huge mass",
+     "p": {
+      "backCount": 1,
+      "backSize": 0.8,
+      "backBlur": 0.22,
+      "backFog": 0.5,
+      "backSpeed": 0.6,
+      "backDepth": 0.6,
+      "parallax": 0.35
+     }
+    },
+    {
+     "id": "three",
+     "name": "Three, drifting",
+     "note": "merging and parting",
+     "p": {
+      "backCount": 3,
+      "backSize": 0.55,
+      "backBlur": 0.18,
+      "backFog": 0.5,
+      "backSpeed": 0.8,
+      "backDepth": 0.6,
+      "parallax": 0.35
+     }
+    },
+    {
+     "id": "haze",
+     "name": "Distant haze",
+     "note": "very soft, very far",
+     "p": {
+      "backCount": 2,
+      "backSize": 0.95,
+      "backBlur": 0.45,
+      "backFog": 0.72,
+      "backSpeed": 0.4,
+      "backDepth": 1,
+      "parallax": 0.35
+     }
+    },
+    {
+     "id": "near",
+     "name": "Close behind",
+     "note": "less blur, less fog",
+     "p": {
+      "backCount": 2,
+      "backSize": 0.6,
+      "backBlur": 0.08,
+      "backFog": 0.3,
+      "backSpeed": 0.8,
+      "backDepth": 0.3,
+      "parallax": 0.35
+     }
+    },
+    {
+     "id": "none",
+     "name": "Foreground only",
+     "note": "no far layer",
+     "p": {
+      "backCount": 0,
+      "backSize": 0.85,
+      "backBlur": 0.2,
+      "backFog": 0.5,
+      "backSpeed": 0.6,
+      "backDepth": 0.6,
+      "parallax": 0.2
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "range",
+     "key": "backCount",
+     "label": "Giant blobs",
+     "min": 0,
+     "max": 3,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "backSize",
+     "label": "Size",
+     "min": 0.3,
+     "max": 1.6,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "backBlur",
+     "label": "Blur",
+     "min": 0,
+     "max": 0.6,
+     "step": 0.005
+    },
+    {
+     "type": "range",
+     "key": "backFog",
+     "label": "Fog",
+     "min": 0,
+     "max": 0.95,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "backSpeed",
+     "label": "Drift speed",
+     "min": 0,
+     "max": 2,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "backDepth",
+     "label": "Distance",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "parallax",
+     "label": "Parallax (pointer / tilt)",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    }
+   ]
+  },
+  {
+   "id": "engine",
+   "label": "Renderer",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "ray",
+     "name": "Raymarch 3D",
+     "note": "true depth, costliest",
+     "p": {
+      "engine": "raymarch",
+      "camDist": 5
+     }
+    },
+    {
+     "id": "raydeep",
+     "name": "Raymarch close",
+     "note": "stronger perspective",
+     "p": {
+      "engine": "raymarch",
+      "camDist": 3.2
+     }
+    },
+    {
+     "id": "slab",
+     "name": "Slab 2.5D",
+     "note": "real normals, very cheap",
+     "p": {
+      "engine": "slab",
+      "camDist": 5
+     }
+    },
+    {
+     "id": "splat",
+     "name": "Splat field",
+     "note": "handles particles",
+     "p": {
+      "engine": "splat",
+      "camDist": 5,
+      "fieldScale": 0.5
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "range",
+     "key": "camDist",
+     "label": "Camera distance",
+     "min": 2.5,
+     "max": 12,
+     "step": 0.1
+    },
+    {
+     "type": "range",
+     "key": "fieldScale",
+     "label": "Field resolution",
+     "min": 0.2,
+     "max": 1,
+     "step": 0.05,
+     "when": {
+      "key": "engine",
+      "in": [
+       "splat"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "material",
+   "label": "Material",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "wax",
+     "name": "Wax",
+     "note": "",
+     "p": {
+      "diffuse": 0.85,
+      "wrap": 0.6,
+      "spec": 0.3,
+      "gloss": 36,
+      "rim": 0.25,
+      "rimPow": 2.5,
+      "env": 0.15,
+      "metal": 0,
+      "emit": 0.3,
+      "ao": 0.7,
+      "sss": 0.6,
+      "glowCore": 0,
+      "irid": 0
+     }
+    },
+    {
+     "id": "gloss",
+     "name": "Glossy",
+     "note": "",
+     "p": {
+      "diffuse": 0.9,
+      "wrap": 0.3,
+      "spec": 0.9,
+      "gloss": 90,
+      "rim": 0.15,
+      "rimPow": 3,
+      "env": 0.5,
+      "metal": 0,
+      "emit": 0,
+      "ao": 0.7,
+      "sss": 0.1,
+      "glowCore": 0,
+      "irid": 0
+     }
+    },
+    {
+     "id": "chrome",
+     "name": "Liquid metal",
+     "note": "",
+     "p": {
+      "diffuse": 0.1,
+      "wrap": 0.2,
+      "spec": 1,
+      "gloss": 160,
+      "rim": 0.1,
+      "rimPow": 4,
+      "env": 1,
+      "metal": 1,
+      "emit": 0,
+      "ao": 0.8,
+      "sss": 0,
+      "glowCore": 0,
+      "irid": 0
+     }
+    },
+    {
+     "id": "clay",
+     "name": "Porcelain",
+     "note": "",
+     "p": {
+      "diffuse": 0.95,
+      "wrap": 0.55,
+      "spec": 0.35,
+      "gloss": 28,
+      "rim": 0.05,
+      "rimPow": 3,
+      "env": 0.25,
+      "metal": 0,
+      "emit": 0,
+      "ao": 1,
+      "sss": 0.15,
+      "glowCore": 0,
+      "irid": 0
+     }
+    },
+    {
+     "id": "xray",
+     "name": "X-ray rim",
+     "note": "",
+     "p": {
+      "diffuse": 0.05,
+      "wrap": 0,
+      "spec": 0.15,
+      "gloss": 60,
+      "rim": 1.5,
+      "rimPow": 2.2,
+      "env": 0,
+      "metal": 0,
+      "emit": 0,
+      "ao": 0.3,
+      "sss": 0,
+      "glowCore": 0,
+      "irid": 0
+     }
+    },
+    {
+     "id": "glow",
+     "name": "Soft glow",
+     "note": "",
+     "p": {
+      "diffuse": 0,
+      "wrap": 0,
+      "spec": 0,
+      "gloss": 20,
+      "rim": 0,
+      "rimPow": 2,
+      "env": 0,
+      "metal": 0,
+      "emit": 0.55,
+      "ao": 0,
+      "sss": 0,
+      "glowCore": 0.9,
+      "irid": 0
+     }
+    },
+    {
+     "id": "jelly",
+     "name": "Jelly",
+     "note": "",
+     "p": {
+      "diffuse": 0.6,
+      "wrap": 0.8,
+      "spec": 0.8,
+      "gloss": 120,
+      "rim": 0.5,
+      "rimPow": 2,
+      "env": 0.35,
+      "metal": 0,
+      "emit": 0.1,
+      "ao": 0.4,
+      "sss": 1,
+      "glowCore": 0,
+      "irid": 0
+     }
+    },
+    {
+     "id": "matte",
+     "name": "Matte",
+     "note": "",
+     "p": {
+      "diffuse": 1,
+      "wrap": 0.4,
+      "spec": 0.05,
+      "gloss": 10,
+      "rim": 0,
+      "rimPow": 2,
+      "env": 0,
+      "metal": 0,
+      "emit": 0,
+      "ao": 0.9,
+      "sss": 0,
+      "glowCore": 0,
+      "irid": 0
+     }
+    },
+    {
+     "id": "pearl",
+     "name": "Pearl",
+     "note": "",
+     "p": {
+      "diffuse": 0.7,
+      "wrap": 0.5,
+      "spec": 0.6,
+      "gloss": 70,
+      "rim": 0.2,
+      "rimPow": 3,
+      "env": 0.3,
+      "metal": 0,
+      "emit": 0,
+      "ao": 0.7,
+      "sss": 0.2,
+      "glowCore": 0,
+      "irid": 0.35
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "range",
+     "key": "diffuse",
+     "label": "Diffuse",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "wrap",
+     "label": "Light wrap",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "spec",
+     "label": "Highlight",
+     "min": 0,
+     "max": 2,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "gloss",
+     "label": "Gloss",
+     "min": 4,
+     "max": 300,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "env",
+     "label": "Reflection",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "metal",
+     "label": "Metal",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "rim",
+     "label": "Rim",
+     "min": 0,
+     "max": 3,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "rimPow",
+     "label": "Rim width",
+     "min": 0.5,
+     "max": 6,
+     "step": 0.05
+    },
+    {
+     "type": "range",
+     "key": "emit",
+     "label": "Self-glow",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "glowCore",
+     "label": "Core glow",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "sss",
+     "label": "Translucency",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "ao",
+     "label": "Seam shading",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "irid",
+     "label": "Iridescence",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    }
+   ]
+  },
+  {
+   "id": "colors",
+   "label": "Colors",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "lava",
+     "name": "Lava",
+     "note": "",
+     "p": {
+      "colA": "#e8231a",
+      "colB": "#ffb019",
+      "bgTop": "#12040c",
+      "bgBot": "#2c0a06",
+      "rimCol": "#ffd08a",
+      "lightCol": "#fff1d6",
+      "haloCol": "#ff5a1e",
+      "colorMode": "heat",
+      "halo": 0.35,
+      "lamp": 0.8,
+      "vignette": 0.5
+     }
+    },
+    {
+     "id": "ember",
+     "name": "Ember (black)",
+     "note": "",
+     "p": {
+      "colA": "#b3160c",
+      "colB": "#ff8a1c",
+      "bgTop": "#000000",
+      "bgBot": "#000000",
+      "rimCol": "#ffb070",
+      "lightCol": "#ffe9cf",
+      "haloCol": "#ff3d00",
+      "colorMode": "heat",
+      "halo": 0.22,
+      "lamp": 0.25,
+      "vignette": 0
+     }
+    },
+    {
+     "id": "mercury",
+     "name": "Mercury",
+     "note": "",
+     "p": {
+      "colA": "#aab4c2",
+      "colB": "#e9eef5",
+      "bgTop": "#0a0d14",
+      "bgBot": "#04050a",
+      "rimCol": "#ffffff",
+      "lightCol": "#ffffff",
+      "haloCol": "#7f93b8",
+      "colorMode": "height",
+      "halo": 0.1,
+      "lamp": 0,
+      "vignette": 0.4
+     }
+    },
+    {
+     "id": "xray",
+     "name": "X-ray (black)",
+     "note": "",
+     "p": {
+      "colA": "#03070c",
+      "colB": "#0a1826",
+      "bgTop": "#000000",
+      "bgBot": "#000000",
+      "rimCol": "#cfeaff",
+      "lightCol": "#bcdcff",
+      "haloCol": "#2c5f8a",
+      "colorMode": "facing",
+      "halo": 0.16,
+      "lamp": 0,
+      "vignette": 0
+     }
+    },
+    {
+     "id": "porcelain",
+     "name": "Porcelain",
+     "note": "",
+     "p": {
+      "colA": "#dcd9d2",
+      "colB": "#f4f2ec",
+      "bgTop": "#e9e8e4",
+      "bgBot": "#d2d0ca",
+      "rimCol": "#ffffff",
+      "lightCol": "#ffffff",
+      "haloCol": "#000000",
+      "colorMode": "normal",
+      "halo": -0.3,
+      "lamp": 0,
+      "vignette": 0.3
+     }
+    },
+    {
+     "id": "slime",
+     "name": "Slime",
+     "note": "",
+     "p": {
+      "colA": "#0fae3c",
+      "colB": "#b9ff3b",
+      "bgTop": "#03110a",
+      "bgBot": "#07200f",
+      "rimCol": "#eaffb0",
+      "lightCol": "#f4ffe0",
+      "haloCol": "#3cff6a",
+      "colorMode": "heat",
+      "halo": 0.3,
+      "lamp": 0.5,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "plasma",
+     "name": "Plasma",
+     "note": "",
+     "p": {
+      "colA": "#6a18ff",
+      "colB": "#ff3df2",
+      "bgTop": "#07020f",
+      "bgBot": "#150624",
+      "rimCol": "#ffc4ff",
+      "lightCol": "#fff0ff",
+      "haloCol": "#b03cff",
+      "colorMode": "heat",
+      "halo": 0.4,
+      "lamp": 0.4,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "ocean",
+     "name": "Ocean",
+     "note": "",
+     "p": {
+      "colA": "#0a4bd8",
+      "colB": "#22e0cf",
+      "bgTop": "#020916",
+      "bgBot": "#04162c",
+      "rimCol": "#bff6ff",
+      "lightCol": "#eaffff",
+      "haloCol": "#1a8cff",
+      "colorMode": "heat",
+      "halo": 0.3,
+      "lamp": 0.5,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "sunset",
+     "name": "Sunset",
+     "note": "",
+     "p": {
+      "colA": "#ff2a6d",
+      "colB": "#ffa530",
+      "bgTop": "#160a26",
+      "bgBot": "#33103a",
+      "rimCol": "#ffe0b0",
+      "lightCol": "#fff0e0",
+      "haloCol": "#ff4d6d",
+      "colorMode": "heat",
+      "halo": 0.3,
+      "lamp": 0.6,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "gold",
+     "name": "Midnight gold",
+     "note": "",
+     "p": {
+      "colA": "#a8741c",
+      "colB": "#ffe08a",
+      "bgTop": "#070810",
+      "bgBot": "#0e1122",
+      "rimCol": "#fff3c4",
+      "lightCol": "#fff6dc",
+      "haloCol": "#ffb84a",
+      "colorMode": "height",
+      "halo": 0.18,
+      "lamp": 0.2,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "aurora",
+     "name": "Aurora",
+     "note": "",
+     "p": {
+      "colA": "#7a5cff",
+      "colB": "#22e6a8",
+      "bgTop": "#030814",
+      "bgBot": "#0a1430",
+      "rimCol": "#d8fff2",
+      "lightCol": "#f0fff8",
+      "haloCol": "#3ce6c0",
+      "colorMode": "heat",
+      "halo": 0.3,
+      "lamp": 0.4,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "candy",
+     "name": "Candy",
+     "note": "",
+     "p": {
+      "colA": "#59c9ff",
+      "colB": "#ff6fb5",
+      "bgTop": "#1a0b2a",
+      "bgBot": "#2b1140",
+      "rimCol": "#ffffff",
+      "lightCol": "#ffffff",
+      "haloCol": "#ff8fd0",
+      "colorMode": "heat",
+      "halo": 0.25,
+      "lamp": 0.4,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "ruby",
+     "name": "Ruby",
+     "note": "",
+     "p": {
+      "colA": "#4a000c",
+      "colB": "#ff2343",
+      "bgTop": "#050005",
+      "bgBot": "#120208",
+      "rimCol": "#ff9aa8",
+      "lightCol": "#ffe0e4",
+      "haloCol": "#ff1a3c",
+      "colorMode": "heat",
+      "halo": 0.3,
+      "lamp": 0.5,
+      "vignette": 0.45
+     }
+    },
+    {
+     "id": "pastel",
+     "name": "Pastel (light)",
+     "note": "",
+     "p": {
+      "colA": "#8fd9c4",
+      "colB": "#ffb9c9",
+      "bgTop": "#f5f1ea",
+      "bgBot": "#e9dfd3",
+      "rimCol": "#ffffff",
+      "lightCol": "#ffffff",
+      "haloCol": "#5a3a2a",
+      "colorMode": "heat",
+      "halo": -0.22,
+      "lamp": 0,
+      "vignette": 0.25
+     }
+    },
+    {
+     "id": "ink",
+     "name": "Ink (light)",
+     "note": "",
+     "p": {
+      "colA": "#15161a",
+      "colB": "#3a3d46",
+      "bgTop": "#f1efe9",
+      "bgBot": "#dedbd3",
+      "rimCol": "#9aa0ad",
+      "lightCol": "#ffffff",
+      "haloCol": "#000000",
+      "colorMode": "height",
+      "halo": -0.28,
+      "lamp": 0,
+      "vignette": 0.25
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "color",
+     "key": "colA",
+     "label": "Blob, cool"
+    },
+    {
+     "type": "color",
+     "key": "colB",
+     "label": "Blob, hot"
+    },
+    {
+     "type": "color",
+     "key": "bgTop",
+     "label": "Background top"
+    },
+    {
+     "type": "color",
+     "key": "bgBot",
+     "label": "Background bottom"
+    },
+    {
+     "type": "color",
+     "key": "rimCol",
+     "label": "Rim"
+    },
+    {
+     "type": "color",
+     "key": "lightCol",
+     "label": "Light"
+    },
+    {
+     "type": "color",
+     "key": "haloCol",
+     "label": "Glow"
+    },
+    {
+     "type": "select",
+     "key": "colorMode",
+     "label": "Color follows",
+     "options": [
+      "heat",
+      "height",
+      "facing",
+      "normal"
+     ]
+    },
+    {
+     "type": "range",
+     "key": "halo",
+     "label": "Halo (− shadow)",
+     "min": -1,
+     "max": 1.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "lamp",
+     "label": "Lamp glow",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "vignette",
+     "label": "Vignette",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    }
+   ]
+  },
+  {
+   "id": "interact",
+   "label": "Interaction",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "none",
+     "name": "None",
+     "note": "",
+     "p": {
+      "pointerMode": "none",
+      "pointerStrength": 1,
+      "pointerRadius": 0.6,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "heat",
+     "name": "Warm touch",
+     "note": "heats what it nears",
+     "p": {
+      "pointerMode": "heat",
+      "pointerStrength": 1,
+      "pointerRadius": 0.6,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "push",
+     "name": "Push",
+     "note": "",
+     "p": {
+      "pointerMode": "push",
+      "pointerStrength": 1,
+      "pointerRadius": 0.6,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "pull",
+     "name": "Pull",
+     "note": "",
+     "p": {
+      "pointerMode": "pull",
+      "pointerStrength": 1,
+      "pointerRadius": 0.9,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "stir",
+     "name": "Stir",
+     "note": "drags along with you",
+     "p": {
+      "pointerMode": "stir",
+      "pointerStrength": 1,
+      "pointerRadius": 0.7,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "swirl",
+     "name": "Vortex",
+     "note": "",
+     "p": {
+      "pointerMode": "swirl",
+      "pointerStrength": 1,
+      "pointerRadius": 0.9,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "blob",
+     "name": "Finger blob",
+     "note": "you are a blob too",
+     "p": {
+      "pointerMode": "pull",
+      "pointerStrength": 0.4,
+      "pointerRadius": 0.8,
+      "pointerBlob": 0.22,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "light",
+     "name": "Light follow",
+     "note": "key light tracks the pointer",
+     "p": {
+      "pointerMode": "none",
+      "pointerStrength": 1,
+      "pointerRadius": 0.6,
+      "pointerBlob": 0,
+      "lightFollow": 1,
+      "tilt": 0,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "tilt",
+     "name": "Tilt gravity",
+     "note": "device tilt or pointer",
+     "p": {
+      "pointerMode": "none",
+      "pointerStrength": 1,
+      "pointerRadius": 0.6,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 1,
+      "tapBurst": 0
+     }
+    },
+    {
+     "id": "burst",
+     "name": "Tap burst",
+     "note": "",
+     "p": {
+      "pointerMode": "none",
+      "pointerStrength": 1,
+      "pointerRadius": 0.6,
+      "pointerBlob": 0,
+      "lightFollow": 0,
+      "tilt": 0,
+      "tapBurst": 1
+     }
+    },
+    {
+     "id": "all",
+     "name": "Everything",
+     "note": "",
+     "p": {
+      "pointerMode": "stir",
+      "pointerStrength": 1,
+      "pointerRadius": 0.7,
+      "pointerBlob": 0.18,
+      "lightFollow": 1,
+      "tilt": 0,
+      "tapBurst": 1
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "select",
+     "key": "pointerMode",
+     "label": "Pointer",
+     "options": [
+      "none",
+      "heat",
+      "push",
+      "pull",
+      "stir",
+      "swirl"
+     ]
+    },
+    {
+     "type": "range",
+     "key": "pointerStrength",
+     "label": "Strength",
+     "min": 0,
+     "max": 3,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "pointerRadius",
+     "label": "Reach",
+     "min": 0.15,
+     "max": 1.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "pointerBlob",
+     "label": "Finger blob size",
+     "min": 0,
+     "max": 0.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "lightFollow",
+     "label": "Light follows pointer",
+     "min": 0,
+     "max": 1,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "tilt",
+     "label": "Tilt gravity",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "tapBurst",
+     "label": "Tap burst",
+     "min": 0,
+     "max": 2,
+     "step": 0.01
+    }
+   ]
+  },
+  {
+   "id": "tuning",
+   "label": "Tuning",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "gloopy",
+     "name": "Gloopy",
+     "note": "",
+     "p": {
+      "speed": 1,
+      "count": 9,
+      "size": 0.26,
+      "sizeVar": 0.5,
+      "blend": 0.55
+     }
+    },
+    {
+     "id": "glacial",
+     "name": "Glacial",
+     "note": "",
+     "p": {
+      "speed": 0.45,
+      "count": 7,
+      "size": 0.3,
+      "sizeVar": 0.5,
+      "blend": 0.65
+     }
+    },
+    {
+     "id": "lively",
+     "name": "Lively",
+     "note": "",
+     "p": {
+      "speed": 2,
+      "count": 10,
+      "size": 0.24,
+      "sizeVar": 0.5,
+      "blend": 0.5
+     }
+    },
+    {
+     "id": "big",
+     "name": "Few and large",
+     "note": "",
+     "p": {
+      "speed": 0.8,
+      "count": 5,
+      "size": 0.38,
+      "sizeVar": 0.3,
+      "blend": 0.6
+     }
+    },
+    {
+     "id": "small",
+     "name": "Many and small",
+     "note": "",
+     "p": {
+      "speed": 1,
+      "count": 16,
+      "size": 0.17,
+      "sizeVar": 0.7,
+      "blend": 0.28
+     }
+    },
+    {
+     "id": "stringy",
+     "name": "Stringy",
+     "note": "",
+     "p": {
+      "speed": 1,
+      "count": 10,
+      "size": 0.22,
+      "sizeVar": 0.5,
+      "blend": 0.95
+     }
+    },
+    {
+     "id": "crisp",
+     "name": "Crisp",
+     "note": "",
+     "p": {
+      "speed": 1,
+      "count": 10,
+      "size": 0.25,
+      "sizeVar": 0.5,
+      "blend": 0.15
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "range",
+     "key": "speed",
+     "label": "Speed",
+     "min": 0.1,
+     "max": 3,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "count",
+     "label": "Blob count",
+     "min": 1,
+     "max": 18,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "size",
+     "label": "Blob size",
+     "min": 0.1,
+     "max": 0.5,
+     "step": 0.005
+    },
+    {
+     "type": "range",
+     "key": "sizeVar",
+     "label": "Size variety",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "blend",
+     "label": "Merge",
+     "min": 0,
+     "max": 1,
+     "step": 0.01
+    }
+   ]
+  },
+  {
+   "id": "power",
+   "label": "Power",
+   "appOnly": false,
+   "presets": [
+    {
+     "id": "saver",
+     "name": "Saver",
+     "note": "15 fps, 0.4× res",
+     "p": {
+      "fps": 15,
+      "boostFps": 30,
+      "resScale": 0.4,
+      "maxDpr": 1,
+      "steps": 20,
+      "adaptive": true,
+      "gpuBudget": 5
+     }
+    },
+    {
+     "id": "balanced",
+     "name": "Balanced",
+     "note": "30 fps, 0.5× res",
+     "p": {
+      "fps": 30,
+      "boostFps": 30,
+      "resScale": 0.5,
+      "maxDpr": 1.5,
+      "steps": 28,
+      "adaptive": true,
+      "gpuBudget": 10
+     }
+    },
+    {
+     "id": "smooth",
+     "name": "Smooth",
+     "note": "60 fps, 0.6× res",
+     "p": {
+      "fps": 60,
+      "boostFps": 60,
+      "resScale": 0.6,
+      "maxDpr": 1.5,
+      "steps": 32,
+      "adaptive": true,
+      "gpuBudget": 20
+     }
+    },
+    {
+     "id": "showcase",
+     "name": "Showcase",
+     "note": "60 fps, full res",
+     "p": {
+      "fps": 60,
+      "boostFps": 60,
+      "resScale": 1,
+      "maxDpr": 2,
+      "steps": 48,
+      "adaptive": false,
+      "gpuBudget": 40
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "select",
+     "key": "fps",
+     "label": "Frame rate",
+     "options": [
+      15,
+      20,
+      24,
+      30,
+      60
+     ]
+    },
+    {
+     "type": "select",
+     "key": "boostFps",
+     "label": "While touched",
+     "options": [
+      15,
+      20,
+      24,
+      30,
+      60
+     ]
+    },
+    {
+     "type": "range",
+     "key": "resScale",
+     "label": "Render scale",
+     "min": 0.2,
+     "max": 1,
+     "step": 0.05
+    },
+    {
+     "type": "range",
+     "key": "maxDpr",
+     "label": "Pixel ratio cap",
+     "min": 1,
+     "max": 3,
+     "step": 0.25
+    },
+    {
+     "type": "range",
+     "key": "steps",
+     "label": "March steps",
+     "min": 12,
+     "max": 64,
+     "step": 1
+    },
+    {
+     "type": "toggle",
+     "key": "adaptive",
+     "label": "Lower scale when over budget"
+    },
+    {
+     "type": "range",
+     "key": "gpuBudget",
+     "label": "GPU budget (% busy)",
+     "min": 2,
+     "max": 40,
+     "step": 1
+    },
+    {
+     "type": "toggle",
+     "key": "autoSaver",
+     "label": "Cap at 20 fps on battery"
+    }
+   ]
+  },
+  {
+   "id": "general",
+   "label": "General",
+   "appOnly": true,
+   "presets": [],
+   "controls": [
+    {
+     "type": "range",
+     "key": "sizeMul",
+     "label": "Blob size ×",
+     "min": 0.5,
+     "max": 2,
+     "step": 0.05
+    },
+    {
+     "type": "range",
+     "key": "countMul",
+     "label": "Blob amount ×",
+     "min": 0.25,
+     "max": 3,
+     "step": 0.05
+    },
+    {
+     "type": "range",
+     "key": "speedMul",
+     "label": "Speed ×",
+     "min": 0.2,
+     "max": 3,
+     "step": 0.05
+    },
+    {
+     "type": "range",
+     "key": "brightness",
+     "label": "Brightness",
+     "min": 0.2,
+     "max": 1.5,
+     "step": 0.01
+    }
+   ]
+  },
+  {
+   "id": "camera",
+   "label": "Camera",
+   "appOnly": true,
+   "presets": [
+    {
+     "id": "front",
+     "name": "Straight on",
+     "note": "",
+     "p": {
+      "zoom": 1,
+      "panX": 0,
+      "panY": 0,
+      "yaw": 0,
+      "pitch": 0,
+      "roll": 0,
+      "sway": 0,
+      "swaySpeed": 1
+     }
+    },
+    {
+     "id": "orbit",
+     "name": "Slow orbit",
+     "note": "the view swings gently",
+     "p": {
+      "zoom": 1,
+      "panX": 0,
+      "panY": 0,
+      "yaw": 0,
+      "pitch": 0,
+      "roll": 0,
+      "sway": 10,
+      "swaySpeed": 1
+     }
+    },
+    {
+     "id": "close",
+     "name": "Close-up",
+     "note": "",
+     "p": {
+      "zoom": 1.6,
+      "panX": 0,
+      "panY": 0,
+      "yaw": 0,
+      "pitch": 0,
+      "roll": 0,
+      "sway": 4,
+      "swaySpeed": 1
+     }
+    },
+    {
+     "id": "wide",
+     "name": "Wide",
+     "note": "more scene, smaller blobs",
+     "p": {
+      "zoom": 0.7,
+      "panX": 0,
+      "panY": 0,
+      "yaw": 0,
+      "pitch": 0,
+      "roll": 0,
+      "sway": 0,
+      "swaySpeed": 1
+     }
+    },
+    {
+     "id": "angle",
+     "name": "From the side",
+     "note": "",
+     "p": {
+      "zoom": 1.1,
+      "panX": 0,
+      "panY": 0,
+      "yaw": 24,
+      "pitch": 8,
+      "roll": 0,
+      "sway": 5,
+      "swaySpeed": 1
+     }
+    },
+    {
+     "id": "below",
+     "name": "From below",
+     "note": "",
+     "p": {
+      "zoom": 1.15,
+      "panX": 0,
+      "panY": 0,
+      "yaw": 0,
+      "pitch": -22,
+      "roll": 0,
+      "sway": 4,
+      "swaySpeed": 1
+     }
+    },
+    {
+     "id": "right",
+     "name": "Off to the right",
+     "note": "keeps the left side clear for icons",
+     "p": {
+      "zoom": 1,
+      "panX": 0.35,
+      "panY": 0,
+      "yaw": -10,
+      "pitch": 0,
+      "roll": 0,
+      "sway": 0,
+      "swaySpeed": 1
+     }
+    },
+    {
+     "id": "dutch",
+     "name": "Tilted",
+     "note": "",
+     "p": {
+      "zoom": 1.15,
+      "panX": 0,
+      "panY": 0,
+      "yaw": 0,
+      "pitch": 0,
+      "roll": 14,
+      "sway": 0,
+      "swaySpeed": 1
+     }
+    }
+   ],
+   "controls": [
+    {
+     "type": "range",
+     "key": "zoom",
+     "label": "Zoom",
+     "min": 0.5,
+     "max": 2.5,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "panX",
+     "label": "Position, left / right",
+     "min": -1,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "panY",
+     "label": "Position, down / up",
+     "min": -1,
+     "max": 1,
+     "step": 0.01
+    },
+    {
+     "type": "range",
+     "key": "yaw",
+     "label": "Turn (degrees)",
+     "min": -45,
+     "max": 45,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "pitch",
+     "label": "Tilt up / down (degrees)",
+     "min": -45,
+     "max": 45,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "roll",
+     "label": "Roll (degrees)",
+     "min": -45,
+     "max": 45,
+     "step": 1
+    },
+    {
+     "type": "range",
+     "key": "sway",
+     "label": "Orbit amount (degrees)",
+     "min": 0,
+     "max": 20,
+     "step": 0.5
+    },
+    {
+     "type": "range",
+     "key": "swaySpeed",
+     "label": "Orbit speed",
+     "min": 0.2,
+     "max": 3,
+     "step": 0.05
+    }
+   ]
+  }
+ ],
+ "looks": [
+  {
+   "id": "lamp",
+   "name": "Lava lamp",
+   "pick": {
+    "sim": "lamp",
+    "scene": "two",
+    "engine": "ray",
+    "material": "wax",
+    "colors": "lava",
+    "interact": "heat",
+    "tuning": "gloopy"
+   }
+  },
+  {
+   "id": "mercury",
+   "name": "Mercury",
+   "pick": {
+    "sim": "drift",
+    "scene": "one",
+    "engine": "ray",
+    "material": "chrome",
+    "colors": "mercury",
+    "interact": "push",
+    "tuning": "big"
+   }
+  },
+  {
+   "id": "xray",
+   "name": "X-ray",
+   "pick": {
+    "sim": "orbit",
+    "scene": "one",
+    "engine": "ray",
+    "material": "xray",
+    "colors": "xray",
+    "interact": "blob",
+    "tuning": "big"
+   }
+  },
+  {
+   "id": "porcelain",
+   "name": "Porcelain",
+   "pick": {
+    "sim": "cluster",
+    "scene": "one",
+    "engine": "ray",
+    "material": "clay",
+    "colors": "porcelain",
+    "interact": "light",
+    "tuning": "small"
+   }
+  },
+  {
+   "id": "plasma",
+   "name": "Plasma",
+   "pick": {
+    "sim": "flow",
+    "scene": "two",
+    "engine": "slab",
+    "material": "glow",
+    "colors": "plasma",
+    "interact": "stir",
+    "tuning": "gloopy"
+   }
+  },
+  {
+   "id": "slime",
+   "name": "Slime",
+   "pick": {
+    "sim": "lamp",
+    "scene": "two",
+    "engine": "slab",
+    "material": "jelly",
+    "colors": "slime",
+    "interact": "pull",
+    "tuning": "stringy"
+   }
+  },
+  {
+   "id": "deep",
+   "name": "Deep sea",
+   "pick": {
+    "sim": "fluid",
+    "scene": "one",
+    "engine": "splat",
+    "material": "jelly",
+    "colors": "ocean",
+    "interact": "stir",
+    "tuning": "gloopy"
+   }
+  },
+  {
+   "id": "molten",
+   "name": "Molten",
+   "pick": {
+    "sim": "fluid",
+    "scene": "two",
+    "engine": "splat",
+    "material": "wax",
+    "colors": "ember",
+    "interact": "heat",
+    "tuning": "gloopy"
+   }
+  },
+  {
+   "id": "gold",
+   "name": "Gold",
+   "pick": {
+    "sim": "swarm",
+    "scene": "haze",
+    "engine": "ray",
+    "material": "chrome",
+    "colors": "gold",
+    "interact": "light",
+    "tuning": "gloopy"
+   }
+  },
+  {
+   "id": "pastel",
+   "name": "Pastel gel",
+   "pick": {
+    "sim": "lampfree",
+    "scene": "two",
+    "engine": "slab",
+    "material": "jelly",
+    "colors": "pastel",
+    "interact": "push",
+    "tuning": "big"
+   }
+  },
+  {
+   "id": "ink",
+   "name": "Ink",
+   "pick": {
+    "sim": "flow",
+    "scene": "two",
+    "engine": "ray",
+    "material": "gloss",
+    "colors": "ink",
+    "interact": "stir",
+    "tuning": "gloopy"
+   }
+  },
+  {
+   "id": "pearl",
+   "name": "Aurora pearl",
+   "pick": {
+    "sim": "drift",
+    "scene": "one",
+    "engine": "ray",
+    "material": "pearl",
+    "colors": "aurora",
+    "interact": "light",
+    "tuning": "gloopy"
+   }
+  },
+  {
+   "id": "sunset",
+   "name": "Sunset wax",
+   "pick": {
+    "sim": "lampfree",
+    "scene": "two",
+    "engine": "ray",
+    "material": "wax",
+    "colors": "sunset",
+    "interact": "heat",
+    "tuning": "glacial"
+   }
+  },
+  {
+   "id": "ruby",
+   "name": "Ruby glass",
+   "pick": {
+    "sim": "orbit",
+    "scene": "one",
+    "engine": "ray",
+    "material": "jelly",
+    "colors": "ruby",
+    "interact": "blob",
+    "tuning": "stringy"
+   }
+  }
+ ]
+}

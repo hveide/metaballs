@@ -1,0 +1,9 @@
+[package]
+name = "metaballs-core"
+description = "Parameters, presets and simulations for the Metaballs wallpaper. No GPU or window code."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "metaballs-render"
+description = "wgpu renderer for the Metaballs wallpaper: three surface renderers and the far layer."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+metaballs-core = { path = "../core" }
+wgpu.workspace = true
+bytemuck.workspace = true
+log.workspace = true

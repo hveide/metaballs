@@ -1,0 +1,1029 @@
+//! Windows host: draws the wallpaper in windows placed between the desktop
+//! background and the desktop icons, one per monitor.
+//!
+//! Power rules, in order of how much they save:
+//!  - nothing is rendered while the session is locked or disconnected, the
+//!    display is off, the user paused it, or battery saver is on
+//!  - a monitor whose desktop is hidden by a maximized or full-screen window
+//!    is skipped
+//!  - frames are timed with a high-resolution waitable timer, so the process
+//!    sleeps between frames without raising the system timer rate
+//!  - on battery the frame rate is capped (see `runner::target_fps`)
+
+use crate::config::{self, Config};
+use crate::info;
+use crate::runner::{target_fps, Engine, Output, Shown};
+use metaballs_render::Gpu;
+use std::ffi::c_void;
+use std::num::NonZeroIsize;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+use windows_sys::core::{BOOL, GUID};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::*;
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WALLPAPER_CLASS: &str = "MetaballsWallpaper";
+const CONTROL_CLASS: &str = "MetaballsControl";
+const MUTEX_NAME: &str = "Local\\MetaballsWallpaper";
+const SETTINGS_MUTEX: &str = "Local\\MetaballsSettings";
+const WM_TRAY: u32 = WM_APP + 1;
+const MENU_SETTINGS: usize = 1;
+const MENU_PAUSE: usize = 2;
+const MENU_QUIT: usize = 3;
+
+// Set by the window procedures, read by the main loop.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+static REATTACH: AtomicBool = AtomicBool::new(false);
+static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
+static TOGGLE_PAUSE: AtomicBool = AtomicBool::new(false);
+static PAUSED_NOW: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+// For restarting after a failure: what to release first, and how long this run has lasted.
+static IS_WALLPAPER: AtomicBool = AtomicBool::new(false);
+static MUTEX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static CONTROL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+// ---------------------------------------------------------------- desktop attachment
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layout {
+    /// Windows 10 and Windows 11 up to 23H2: a WorkerW window behind the icons.
+    Classic,
+    /// Windows 11 24H2 and later: icons and wallpaper are both children of Progman.
+    Raised,
+    /// Neither was found; draw directly inside Progman.
+    Fallback,
+    /// An ordinary window, for testing.
+    Window,
+}
+
+#[derive(Clone, Copy)]
+struct Host {
+    layout: Layout,
+    parent: HWND,
+    /// Raised layout: the icon view our windows must stay below, and the
+    /// static wallpaper they must stay above.
+    def_view: HWND,
+    static_wallpaper: HWND,
+}
+
+unsafe extern "system" fn find_def_view_owner(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let view = FindWindowExW(hwnd, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
+    if !view.is_null() {
+        *(lparam as *mut HWND) = hwnd;
+        return 0;
+    }
+    1
+}
+
+/// Ask Explorer to split the desktop into layers and find where to draw.
+unsafe fn find_host() -> Option<Host> {
+    let progman = FindWindowW(wide("Progman").as_ptr(), null());
+    if progman.is_null() {
+        return None;
+    }
+    // Undocumented but long-lived: this message makes Explorer create the
+    // WorkerW layer that sits behind the icons.
+    let mut result = 0usize;
+    SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &mut result);
+    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, &mut result);
+
+    let worker = wide("WorkerW");
+    for _ in 0..20 {
+        let view_in_progman = FindWindowExW(progman, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
+        let worker_in_progman = FindWindowExW(progman, null_mut(), worker.as_ptr(), null());
+        if !view_in_progman.is_null() && !worker_in_progman.is_null() {
+            return Some(Host { layout: Layout::Raised, parent: progman, def_view: view_in_progman, static_wallpaper: worker_in_progman });
+        }
+        let mut owner: HWND = null_mut();
+        EnumWindows(Some(find_def_view_owner), &mut owner as *mut HWND as LPARAM);
+        if !owner.is_null() && owner != progman {
+            let behind = FindWindowExW(null_mut(), owner, worker.as_ptr(), null());
+            if !behind.is_null() {
+                return Some(Host { layout: Layout::Classic, parent: behind, def_view: null_mut(), static_wallpaper: null_mut() });
+            }
+        }
+        Sleep(100);
+    }
+    let view = FindWindowExW(progman, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
+    Some(Host { layout: Layout::Fallback, parent: progman, def_view: view, static_wallpaper: null_mut() })
+}
+
+#[derive(Clone, Copy)]
+struct Monitor {
+    rect: RECT,
+    scale: f32,
+}
+
+unsafe extern "system" fn collect_monitor(mon: HMONITOR, _dc: HDC, rect: *mut RECT, lparam: LPARAM) -> BOOL {
+    let list = &mut *(lparam as *mut Vec<Monitor>);
+    let (mut dx, mut dy) = (96u32, 96u32);
+    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    list.push(Monitor { rect: *rect, scale: dx as f32 / 96.0 });
+    1
+}
+
+unsafe fn monitors() -> Vec<Monitor> {
+    let mut list: Vec<Monitor> = Vec::new();
+    EnumDisplayMonitors(null_mut(), null(), Some(collect_monitor), &mut list as *mut _ as LPARAM);
+    list
+}
+
+// ---------------------------------------------------------------- window procedures
+
+unsafe extern "system" fn wallpaper_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            ValidateRect(hwnd, null());
+            0
+        }
+        WM_CLOSE => {
+            // Only the test window has a close button.
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// From winuser.h / wtsapi32.h; spelled out here to keep the feature list short.
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_CONSOLE_CONNECT: usize = 1;
+const WTS_CONSOLE_DISCONNECT: usize = 2;
+const WTS_REMOTE_CONNECT: usize = 3;
+const WTS_REMOTE_DISCONNECT: usize = 4;
+const WTS_SESSION_LOCK: usize = 7;
+const WTS_SESSION_UNLOCK: usize = 8;
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID { data1: 0x6fe69556, data2: 0x704a, data3: 0x47a0, data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47] };
+
+unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_WTSSESSION_CHANGE => {
+            match wparam {
+                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => LOCKED.store(true, Ordering::Relaxed),
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => LOCKED.store(false, Ordering::Relaxed),
+                _ => {}
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            match wparam as u32 {
+                PBT_APMSUSPEND => SUSPENDED.store(true, Ordering::Relaxed),
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => SUSPENDED.store(false, Ordering::Relaxed),
+                PBT_POWERSETTINGCHANGE => {
+                    let setting = &*(lparam as *const POWERBROADCAST_SETTING);
+                    let g = &setting.PowerSetting;
+                    let d = &GUID_CONSOLE_DISPLAY_STATE;
+                    if g.data1 == d.data1 && g.data2 == d.data2 && g.data3 == d.data3 && g.data4 == d.data4 && setting.DataLength >= 1 {
+                        // 0 off, 1 on, 2 dimmed
+                        DISPLAY_OFF.store(setting.Data[0] == 0, Ordering::Relaxed);
+                    }
+                }
+                _ => {}
+            }
+            1
+        }
+        WM_DISPLAYCHANGE => {
+            REATTACH.store(true, Ordering::Relaxed);
+            0
+        }
+        WM_TRAY => {
+            match lparam as u32 & 0xFFFF {
+                WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                WM_LBUTTONDBLCLK => OPEN_SETTINGS.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => {
+            // Explorer restarted: its desktop windows, and ours inside them, are gone.
+            if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+                REATTACH.store(true, Ordering::Relaxed);
+                add_tray_icon(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tray icon
+
+/// The program's own icon (resource 1, see build.rs) at the tray's size.
+unsafe fn app_icon() -> HICON {
+    let size = GetSystemMetrics(SM_CXSMICON);
+    let icon = LoadImageW(GetModuleHandleW(null()), 1 as *const u16, IMAGE_ICON, size, size, 0) as HICON;
+    if icon.is_null() {
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    } else {
+        icon
+    }
+}
+
+unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = 1;
+    data
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    let mut data = tray_data(hwnd);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = WM_TRAY;
+    data.hIcon = app_icon();
+    for (i, c) in "Metaballs".encode_utf16().enumerate() {
+        data.szTip[i] = c;
+    }
+    Shell_NotifyIconW(NIM_ADD, &data);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, MENU_SETTINGS, wide("Settings").as_ptr());
+    let pause = if PAUSED_NOW.load(Ordering::Relaxed) { "Resume" } else { "Pause" };
+    AppendMenuW(menu, MF_STRING, MENU_PAUSE, wide(pause).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, MENU_QUIT, wide("Quit").as_ptr());
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    // Without this the menu does not close when the user clicks elsewhere.
+    SetForegroundWindow(hwnd);
+    let choice = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
+    DestroyMenu(menu);
+    match choice as usize {
+        MENU_SETTINGS => OPEN_SETTINGS.store(true, Ordering::Relaxed),
+        MENU_PAUSE => TOGGLE_PAUSE.store(true, Ordering::Relaxed),
+        MENU_QUIT => PostQuitMessage(0),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- what is on screen
+
+struct CoverQuery {
+    monitor: RECT,
+    covered: bool,
+}
+
+unsafe extern "system" fn check_cover(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let q = &mut *(lparam as *mut CoverQuery);
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return 1;
+    }
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_TRANSPARENT != 0 || ex & WS_EX_TOOLWINDOW != 0 {
+        return 1; // click-through overlays and tool windows do not count
+    }
+    // Store apps keep hidden "cloaked" windows around.
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &mut cloaked as *mut u32 as *mut c_void, 4);
+    if cloaked != 0 {
+        return 1;
+    }
+    let class = class_name(hwnd);
+    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | WALLPAPER_CLASS | CONTROL_CLASS) {
+        return 1;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut r);
+    let m = &q.monitor;
+    // A maximized window overhangs the monitor by its border, so "contains" covers
+    // both maximized and full-screen windows. The work area variant catches
+    // maximized windows that leave the taskbar showing.
+    let slack = 2;
+    let covers_width = r.left <= m.left + slack && r.right >= m.right - slack;
+    let covers_top = r.top <= m.top + slack;
+    let covers_most = r.bottom >= m.bottom - (m.bottom - m.top) / 8;
+    if covers_width && covers_top && covers_most {
+        q.covered = true;
+        return 0;
+    }
+    1
+}
+
+unsafe fn is_covered(monitor: &RECT) -> bool {
+    let mut q = CoverQuery { monitor: *monitor, covered: false };
+    EnumWindows(Some(check_cover), &mut q as *mut _ as LPARAM);
+    q.covered
+}
+
+/// Is the point over the bare desktop (icons or wallpaper), or over `own`?
+unsafe fn over_desktop(pt: POINT, own: HWND) -> bool {
+    let hit = WindowFromPoint(pt);
+    if hit.is_null() {
+        return false;
+    }
+    let root = GetAncestor(hit, GA_ROOT);
+    if !own.is_null() && (root == own || hit == own) {
+        return true;
+    }
+    matches!(class_name(root).as_str(), "Progman" | "WorkerW")
+}
+
+struct Power {
+    on_battery: bool,
+    saver: bool,
+    /// Charge in percent, if there is a battery.
+    percent: Option<u8>,
+}
+
+unsafe fn power_status() -> Power {
+    let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
+    if GetSystemPowerStatus(&mut s) == 0 {
+        return Power { on_battery: false, saver: false, percent: None };
+    }
+    let has_battery = s.BatteryFlag != 255 && s.BatteryFlag & 128 == 0 && s.BatteryLifePercent <= 100;
+    Power { on_battery: s.ACLineStatus == 0, saver: s.SystemStatusFlag & 1 != 0, percent: has_battery.then_some(s.BatteryLifePercent) }
+}
+
+/// What the whole computer is drawing from its battery right now, in watts.
+/// None when plugged in or when the battery does not report it.
+unsafe fn battery_draw_watts() -> Option<f32> {
+    let mut b: SYSTEM_BATTERY_STATE = std::mem::zeroed();
+    let size = std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32;
+    if CallNtPowerInformation(SystemBatteryState, null(), 0, &mut b as *mut _ as *mut c_void, size) != 0 {
+        return None;
+    }
+    // The rate is signed milliwatts, negative while discharging.
+    let rate = b.Rate as i32;
+    if !b.BatteryPresent || !b.Discharging || rate == 0 || rate == i32::MIN {
+        return None;
+    }
+    Some(rate.unsigned_abs() as f32 / 1000.0)
+}
+
+/// CPU time this process has used so far, in seconds.
+unsafe fn cpu_seconds() -> f64 {
+    let mut times: [FILETIME; 4] = std::mem::zeroed();
+    let [created, exited, kernel, user] = &mut times;
+    if GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) == 0 {
+        return 0.0;
+    }
+    let ticks = |t: &FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    (ticks(kernel) + ticks(user)) as f64 / 1e7
+}
+
+unsafe fn memory_mb() -> f32 {
+    let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+    m.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) == 0 {
+        return 0.0;
+    }
+    m.WorkingSetSize as f32 / (1024.0 * 1024.0)
+}
+
+/// Measures usage between two status reports.
+struct Meter {
+    at: Instant,
+    cpu: f64,
+    frames: u64,
+}
+
+// ---------------------------------------------------------------- windows and outputs
+
+struct Screen {
+    hwnd: HWND,
+    /// Position on the virtual desktop, in physical pixels.
+    rect: RECT,
+    dpi_scale: f32,
+    output: Output,
+    /// Since when every frame has failed, if they have.
+    failing_since: Option<f64>,
+    covered: bool,
+    was_down: bool,
+}
+
+unsafe fn register_classes(instance: HINSTANCE) {
+    let name = wide(WALLPAPER_CLASS);
+    let class = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(wallpaper_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: instance,
+        hIcon: null_mut(),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: name.as_ptr(),
+    };
+    RegisterClassW(&class);
+    let name = wide(CONTROL_CLASS);
+    let class = WNDCLASSW { lpfnWndProc: Some(control_proc), lpszClassName: name.as_ptr(), hCursor: null_mut(), ..class };
+    RegisterClassW(&class);
+}
+
+unsafe fn create_surface(instance: &wgpu::Instance, hwnd: HWND, hinstance: HINSTANCE) -> Result<wgpu::Surface<'static>, String> {
+    use raw_window_handle::{RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle};
+    let mut handle = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).ok_or("null window")?);
+    handle.hinstance = NonZeroIsize::new(hinstance as isize);
+    instance
+        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
+            raw_window_handle: RawWindowHandle::Win32(handle),
+        })
+        .map_err(|e| format!("could not create a surface: {e}"))
+}
+
+/// Create one window per monitor inside the desktop (or one ordinary window).
+unsafe fn create_windows(host: &Host, hinstance: HINSTANCE, primary_only: bool) -> Vec<(HWND, RECT, f32)> {
+    let class = wide(WALLPAPER_CLASS);
+    let title = wide("Metaballs");
+    let mut out = Vec::new();
+    if host.layout == Layout::Window {
+        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 960, 600, null_mut(), null_mut(), hinstance, null());
+        let mut r: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut r);
+        out.push((hwnd, r, GetDpiForWindow(hwnd) as f32 / 96.0));
+        return out;
+    }
+    let layered = std::env::var("METABALLS_ATTACH").as_deref() == Ok("layered");
+    for m in monitors() {
+        // The main monitor is the one at the origin of the desktop.
+        if primary_only && (m.rect.left != 0 || m.rect.top != 0) {
+            continue;
+        }
+        let (w, h) = (m.rect.right - m.rect.left, m.rect.bottom - m.rect.top);
+        let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | if layered { WS_EX_LAYERED } else { 0 };
+        let hwnd = CreateWindowExW(ex, class.as_ptr(), title.as_ptr(), WS_POPUP, m.rect.left, m.rect.top, w, h, null_mut(), null_mut(), hinstance, null());
+        if hwnd.is_null() {
+            continue;
+        }
+        if layered {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+        SetParent(hwnd, host.parent);
+        // Monitor coordinates are relative to the primary monitor; the parent's
+        // origin is the top-left of the whole desktop.
+        let mut pts = [POINT { x: m.rect.left, y: m.rect.top }];
+        MapWindowPoints(null_mut(), host.parent, pts.as_mut_ptr(), 1);
+        let after = if host.def_view.is_null() { HWND_TOP } else { host.def_view };
+        SetWindowPos(hwnd, after, pts[0].x, pts[0].y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if !host.static_wallpaper.is_null() {
+            SetWindowPos(host.static_wallpaper, hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        out.push((hwnd, m.rect, m.scale));
+    }
+    out
+}
+
+/// Write `status.json`: what the wallpaper is doing and what it costs. The
+/// settings window's Performance tab reads it.
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_status(cfg_dir: &std::path::Path, engine: &Engine, screens: &[Screen], fps: f32, state: &str, host: &Host, power: &Power, meter: &mut Meter) {
+    let list: Vec<serde_json::Value> = screens
+        .iter()
+        .map(|s| {
+            let (w, h) = s.output.size();
+            let (iw, ih) = s.output.internal();
+            serde_json::json!({ "size": [w, h], "internal": [iw, ih], "scale": s.output.scale(), "dpiScale": s.dpi_scale, "gpuMs": s.output.gpu_ms, "covered": s.covered, "frames": s.output.frames })
+        })
+        .collect();
+    let elapsed = meter.at.elapsed().as_secs_f64().max(1e-3);
+    let cpu = cpu_seconds();
+    let frames = screens.iter().map(|s| s.output.frames).max().unwrap_or(0);
+    let cpu_percent = ((cpu - meter.cpu) / elapsed * 100.0).max(0.0);
+    let actual_fps = frames.saturating_sub(meter.frames) as f64 / elapsed;
+    *meter = Meter { at: Instant::now(), cpu, frames };
+    let v = serde_json::json!({
+        "version": crate::VERSION,
+        "pid": std::process::id(),
+        "state": state,
+        "fps": fps,
+        "actualFps": actual_fps,
+        "cpuPercent": cpu_percent,
+        "memMb": memory_mb(),
+        "uptime": STARTED.get().map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
+        "gpu": engine.gpu.describe(),
+        "software": engine.gpu.software,
+        "layout": format!("{:?}", host.layout),
+        "onBattery": power.on_battery,
+        "batteryPercent": power.percent,
+        "drawWatts": battery_draw_watts(),
+        "pointer": screens.iter().any(|s| s.output.scene.pointer.inside),
+        "screens": list,
+    });
+    // Written whole and then renamed, so a reader never sees half a file.
+    let tmp = cfg_dir.join("status.json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, cfg_dir.join("status.json"));
+    }
+}
+
+/// Run as the wallpaper (`window` false) or in an ordinary window.
+pub fn run(window: bool) -> Result<(), String> {
+    unsafe { run_inner(window) }
+}
+
+unsafe fn run_inner(window: bool) -> Result<(), String> {
+    if !window {
+        let mutex = CreateMutexW(null(), 0, wide(MUTEX_NAME).as_ptr());
+        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            info!("already running");
+            return Ok(());
+        }
+        MUTEX.store(mutex, Ordering::Relaxed);
+        IS_WALLPAPER.store(true, Ordering::Relaxed);
+        // A crash anywhere below restarts the wallpaper instead of leaving the
+        // desktop without one until the next sign-in.
+        std::panic::set_hook(Box::new(|info| restart(&format!("panic: {info}"))));
+    }
+    let _ = STARTED.set(Instant::now());
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let hinstance = GetModuleHandleW(null());
+    register_classes(hinstance);
+
+    // A hidden top-level window for the tray icon and system notifications.
+    let control = CreateWindowExW(0, wide(CONTROL_CLASS).as_ptr(), wide("Metaballs").as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hinstance, null());
+    TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+    if !window {
+        CONTROL.store(control, Ordering::Relaxed);
+        add_tray_icon(control);
+        WTSRegisterSessionNotification(control, 0 /* this session only */);
+        RegisterPowerSettingNotification(control as HANDLE, &GUID_CONSOLE_DISPLAY_STATE, 0 /* window handle */);
+    }
+
+    let find = |window: bool| -> Result<Host, String> {
+        if window {
+            Ok(Host { layout: Layout::Window, parent: null_mut(), def_view: null_mut(), static_wallpaper: null_mut() })
+        } else {
+            find_host().ok_or("the desktop window (Progman) was not found".to_string())
+        }
+    };
+    let mut host = find(window)?;
+    info!("desktop layout: {:?}, parent class {}", host.layout, if host.parent.is_null() { "-".into() } else { class_name(host.parent) });
+
+    let mut cfg = Config::load();
+    let cfg_dir = config::dir();
+    let mut watcher = config::Watcher::new();
+
+    let instance = Gpu::instance();
+    let windows = create_windows(&host, hinstance, cfg.app.primary_only);
+    if windows.is_empty() {
+        return Err("no monitor to draw on".into());
+    }
+    let mut surfaces = Vec::new();
+    for (hwnd, _, _) in &windows {
+        surfaces.push(create_surface(&instance, *hwnd, hinstance)?);
+    }
+    let gpu = pollster::block_on(Gpu::new(instance, surfaces.first(), cfg.app.low_power_gpu))?;
+    info!("gpu: {}{}", gpu.describe(), if gpu.software { " (software)" } else { "" });
+    // A driver update or a GPU reset takes the device away; the main loop
+    // then starts the wallpaper afresh.
+    gpu.device.set_device_lost_callback(|reason, message| {
+        info!("graphics device lost ({reason:?}): {message}");
+        DEVICE_LOST.store(true, Ordering::Relaxed);
+    });
+    let mut engine = Engine::new(gpu);
+    // For testing the recovery paths: METABALLS_TEST_CRASH=panic:5 or lost:5
+    // fails that many seconds after starting.
+    let test_crash = std::env::var("METABALLS_TEST_CRASH").ok().and_then(|v| {
+        let (kind, secs) = v.split_once(':')?;
+        Some((kind.to_string(), secs.parse::<f64>().ok()?))
+    });
+
+    let make_screens = |engine: &Engine, windows: Vec<(HWND, RECT, f32)>, surfaces: Vec<wgpu::Surface<'static>>, cfg: &Config| -> Vec<Screen> {
+        windows
+            .into_iter()
+            .zip(surfaces)
+            .map(|((hwnd, rect, scale), surface)| {
+                let (w, h) = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
+                info!("screen {}x{} at {},{} scale {scale}", w, h, rect.left, rect.top);
+                Screen { hwnd, rect, dpi_scale: scale, output: Output::new(engine, surface, w, h, scale, &cfg.state.params), failing_since: None, covered: false, was_down: false }
+            })
+            .collect()
+    };
+    let mut screens = make_screens(&engine, windows, surfaces, &cfg);
+
+    // Sleeps to the exact frame time without raising the system timer rate.
+    let timer = CreateWaitableTimerExW(null(), null(), 0x2 /* high resolution */, 0x1F0003 /* all access */);
+
+    let start = Instant::now();
+    let mut next_frame = 0.0f64;
+    let mut last_frame = 0.0f64;
+    let mut last_poll = -10.0f64;
+    let mut last_status = -10.0f64;
+    let mut settings_open = false;
+    let mut last_recovery = -1e9f64;
+    let mut meter = Meter { at: Instant::now(), cpu: cpu_seconds(), frames: 0 };
+    let mut power = power_status();
+    let mut fps = cfg.state.params.fps;
+    let mut state = "running";
+    let mut msg: MSG = std::mem::zeroed();
+
+    'main: loop {
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            if msg.message == WM_QUIT {
+                break 'main;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let now = start.elapsed().as_secs_f64();
+
+        if DEVICE_LOST.load(Ordering::Relaxed) {
+            restart("the graphics device was lost");
+        }
+        if let Some((kind, after)) = &test_crash {
+            if now > *after {
+                match kind.as_str() {
+                    "lost" => {
+                        // wgpu reports a destroyed device the next time it is polled.
+                        engine.gpu.device.destroy();
+                        let _ = engine.gpu.device.poll(wgpu::PollType::Poll);
+                    }
+                    _ => panic!("test crash"),
+                }
+            }
+        }
+
+        if OPEN_SETTINGS.swap(false, Ordering::Relaxed) {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("settings").spawn();
+            }
+        }
+        if TOGGLE_PAUSE.swap(false, Ordering::Relaxed) {
+            cfg.app.paused = !cfg.app.paused;
+            let _ = cfg.save();
+        }
+        if REATTACH.swap(false, Ordering::Relaxed) && !window {
+            // Monitors changed or Explorer restarted: start over with fresh windows.
+            info!("re-attaching to the desktop");
+            for s in screens.drain(..) {
+                let hwnd = s.hwnd;
+                drop(s);
+                DestroyWindow(hwnd);
+            }
+            Sleep(500);
+            host = find(false)?;
+            let windows = create_windows(&host, hinstance, cfg.app.primary_only);
+            let mut surfaces = Vec::new();
+            for (hwnd, _, _) in &windows {
+                surfaces.push(create_surface(&engine.gpu.instance, *hwnd, hinstance)?);
+            }
+            screens = make_screens(&engine, windows, surfaces, &cfg);
+        }
+
+        // Slow checks, twice a second.
+        if now - last_poll >= 0.5 {
+            last_poll = now;
+            if let Some(new) = watcher.poll() {
+                let old = std::mem::replace(&mut cfg, new);
+                for s in &mut screens {
+                    s.output.scene.params_changed(&old.state.params, &cfg.state.params);
+                }
+                if old.app.primary_only != cfg.app.primary_only {
+                    REATTACH.store(true, Ordering::Relaxed);
+                }
+                if old.app.low_power_gpu != cfg.app.low_power_gpu && !window {
+                    // The GPU is chosen at startup.
+                    info!("GPU preference changed, starting again");
+                    relaunch(None);
+                }
+            }
+            power = power_status();
+            settings_open = settings_running();
+            for s in &mut screens {
+                if window {
+                    let mut r: RECT = std::mem::zeroed();
+                    GetClientRect(s.hwnd, &mut r);
+                    let mut origin = POINT { x: 0, y: 0 };
+                    ClientToScreen(s.hwnd, &mut origin);
+                    s.rect = RECT { left: origin.x, top: origin.y, right: origin.x + r.right, bottom: origin.y + r.bottom };
+                    s.output.resize(&engine, r.right.max(1) as u32, r.bottom.max(1) as u32, GetDpiForWindow(s.hwnd) as f32 / 96.0);
+                    s.covered = IsIconic(s.hwnd) != 0;
+                } else {
+                    s.covered = cfg.app.pause_when_covered && is_covered(&s.rect);
+                    if IsWindow(s.hwnd) == 0 {
+                        REATTACH.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            PAUSED_NOW.store(cfg.app.paused, Ordering::Relaxed);
+        }
+
+        let new_state = if cfg.app.paused {
+            "paused"
+        } else if LOCKED.load(Ordering::Relaxed) {
+            "locked"
+        } else if DISPLAY_OFF.load(Ordering::Relaxed) || SUSPENDED.load(Ordering::Relaxed) {
+            "display off"
+        } else if cfg.app.pause_on_battery_saver && power.saver {
+            "battery saver"
+        } else if cfg.app.pause_on_battery && power.on_battery {
+            "on battery"
+        } else if screens.iter().all(|s| s.covered) {
+            "covered"
+        } else {
+            "running"
+        };
+        if new_state != state {
+            state = new_state;
+            info!("state: {state}");
+            last_status = -10.0;
+        }
+
+        let mut wait = 0.5f64;
+        if state == "running" {
+            if now >= next_frame {
+                let dt = (now - last_frame).clamp(0.0, 0.1) as f32;
+                last_frame = now;
+
+                // The desktop gets no mouse messages of its own (the icon view
+                // takes them), so ask where the cursor is.
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let own = if window { screens[0].hwnd } else { null_mut() };
+                let on_desktop = over_desktop(pt, own);
+                let down = GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0;
+                let mut idle = f64::MAX;
+                for s in &mut screens {
+                    let r = &s.rect;
+                    let inside = on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                    let pointer = &mut s.output.scene.pointer;
+                    if inside {
+                        let nx = (pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32 * 2.0 - 1.0;
+                        let ny = 1.0 - (pt.y - r.top) as f32 / (r.bottom - r.top).max(1) as f32 * 2.0;
+                        if down && !s.was_down {
+                            pointer.press(nx, ny, now);
+                        } else {
+                            pointer.moved(nx, ny, now);
+                        }
+                    } else {
+                        pointer.leave();
+                    }
+                    if !down && s.was_down {
+                        pointer.release(now, false);
+                    }
+                    s.was_down = down && (inside || s.was_down);
+                    idle = idle.min(pointer.idle(now));
+                }
+
+                fps = target_fps(&cfg.state.params, idle, power.on_battery, engine.gpu.software);
+                for s in &mut screens {
+                    if s.covered {
+                        s.failing_since = None;
+                        continue;
+                    }
+                    match s.output.frame(&mut engine, &cfg.state.params, dt, now, fps) {
+                        Shown::Failed => {
+                            // Frames that keep failing mean the window or its swapchain
+                            // is broken: build them again, at most once a minute.
+                            let since = *s.failing_since.get_or_insert(now);
+                            if now - since > 10.0 && now - last_recovery > 60.0 {
+                                info!("no frame shown for {:.0} s", now - since);
+                                last_recovery = now;
+                                REATTACH.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        _ => s.failing_since = None,
+                    }
+                }
+                // Deadline-based: a late frame does not push the following ones back.
+                let interval = 1.0 / fps as f64;
+                next_frame = if now - next_frame > interval { now + interval } else { next_frame + interval };
+            }
+            wait = (next_frame - start.elapsed().as_secs_f64()).clamp(0.0, 0.5);
+        } else {
+            last_frame = now;
+            next_frame = now;
+        }
+
+        // Once a second while the settings window is open to read it, rarely otherwise.
+        if now - last_status >= if settings_open { 1.0 } else { 5.0 } {
+            last_status = now;
+            write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter);
+        }
+
+        if wait > 0.0005 {
+            if !timer.is_null() {
+                let due = -((wait * 1e7) as i64); // relative, in 100 ns units
+                SetWaitableTimer(timer, &due, 0, None, null(), 0);
+                MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            } else {
+                MsgWaitForMultipleObjectsEx(0, null(), (wait * 1000.0) as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+    }
+
+    info!("quitting");
+    remove_tray_icon(control);
+    for s in screens.drain(..) {
+        let hwnd = s.hwnd;
+        drop(s);
+        DestroyWindow(hwnd);
+    }
+    if !window {
+        // Ask Explorer to repaint the normal wallpaper where ours was.
+        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, null_mut(), SPIF_UPDATEINIFILE);
+        write_status(&cfg_dir, &engine, &[], 0.0, "stopped", &host, &power, &mut meter);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- recovery
+
+/// Start a fresh copy of the wallpaper and end this one. `failures` is how
+/// many times in a row it has had to do that, or None for a planned restart.
+fn relaunch(failures: Option<u32>) -> ! {
+    unsafe {
+        let control = CONTROL.swap(null_mut(), Ordering::Relaxed);
+        if !control.is_null() {
+            remove_tray_icon(control);
+        }
+        // The new copy must not find this one still holding the "already running" mark.
+        let mutex = MUTEX.swap(null_mut(), Ordering::Relaxed);
+        if !mutex.is_null() {
+            CloseHandle(mutex);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut command = std::process::Command::new(exe);
+        match failures {
+            Some(n) => command.env("METABALLS_RESTARTS", n.to_string()),
+            None => command.env_remove("METABALLS_RESTARTS"),
+        };
+        let _ = command.spawn();
+    }
+    std::process::exit(if failures.is_some() { 1 } else { 0 });
+}
+
+/// Something went wrong: start again, unless that keeps happening, in which
+/// case say so and stop.
+fn restart(reason: &str) -> ! {
+    info!("{reason}");
+    if !IS_WALLPAPER.load(Ordering::Relaxed) {
+        std::process::exit(1);
+    }
+    let before: u32 = std::env::var("METABALLS_RESTARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // A run that lasted a while was a working one; start counting again.
+    let lasted = STARTED.get().map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let failures = if lasted > 120 { 1 } else { before + 1 };
+    if failures > 3 {
+        info!("giving up after {before} restarts");
+        unsafe {
+            let control = CONTROL.swap(null_mut(), Ordering::Relaxed);
+            if !control.is_null() {
+                remove_tray_icon(control);
+            }
+        }
+        error_box(&format!("Metaballs stopped because it kept failing.\n\n{reason}\n\nDetails are in {}", config::dir().join("metaballs.log").display()));
+        std::process::exit(1);
+    }
+    info!("restarting (attempt {failures} of 3)");
+    relaunch(Some(failures))
+}
+
+/// The wallpaper could not start (no desktop yet, no GPU yet). Right after
+/// sign-in that can be temporary, so wait a little and try again.
+pub fn restart_after_failure(reason: &str) -> ! {
+    IS_WALLPAPER.store(true, Ordering::Relaxed);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    restart(reason)
+}
+
+pub fn error_box(text: &str) {
+    unsafe {
+        MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Metaballs").as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+// ---------------------------------------------------------------- used by the settings window
+
+/// Is the wallpaper process running?
+pub fn wallpaper_running() -> bool {
+    unsafe {
+        let h = OpenMutexW(0x00100000 /* SYNCHRONIZE */, 0, wide(MUTEX_NAME).as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+/// Start the wallpaper unless it is already running.
+pub fn start_wallpaper() {
+    if !wallpaper_running() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).env_remove("METABALLS_RESTARTS").spawn();
+        }
+    }
+}
+
+fn settings_running() -> bool {
+    unsafe {
+        let h = OpenMutexW(0x00100000 /* SYNCHRONIZE */, 0, wide(SETTINGS_MUTEX).as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+/// Called by the settings window when it starts. Returns false if one is
+/// already open, after bringing that one to the front.
+pub fn claim_settings_window() -> bool {
+    unsafe {
+        let mutex = CreateMutexW(null(), 0, wide(SETTINGS_MUTEX).as_ptr());
+        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let hwnd = FindWindowW(null(), wide(crate::settings::TITLE).as_ptr());
+            if !hwnd.is_null() {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            return false;
+        }
+        true // the handle is kept for the life of the process
+    }
+}
+
+/// Open a folder in Explorer.
+pub fn open_folder(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// Ask the running wallpaper to quit.
+pub fn stop_wallpaper() {
+    unsafe {
+        let hwnd = FindWindowW(wide(CONTROL_CLASS).as_ptr(), null());
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// Does the wallpaper start when the user signs in?
+pub fn autostart_enabled() -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let found = RegQueryValueExW(key, wide("Metaballs").as_ptr(), null(), null_mut(), null_mut(), null_mut()) == 0;
+        RegCloseKey(key);
+        found
+    }
+}
+
+pub fn set_autostart(on: bool) -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let name = wide("Metaballs");
+        let ok = if on {
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+            let value = wide(&format!("\"{exe}\""));
+            RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr() as *const u8, (value.len() * 2) as u32) == 0
+        } else {
+            RegDeleteValueW(key, name.as_ptr()) == 0
+        };
+        RegCloseKey(key);
+        ok
+    }
+}

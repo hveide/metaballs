@@ -1,0 +1,9 @@
+# Build output
+engine/target/
+dist/
+# VM test channel: queued commands and their results
+vm/in/
+vm/out/
+# Local tool settings
+.claude/
+__pycache__/
