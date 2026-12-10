@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "metaballs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "eframe",
  "embed-resource",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "metaballs-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "metaballs-render"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bytemuck",
  "log",
