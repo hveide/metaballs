@@ -3,7 +3,7 @@
 //!   metaballs                 run as the desktop wallpaper
 //!   metaballs settings        open the settings window
 //!   metaballs open            start the wallpaper if needed, then open settings
-//!   metaballs window          run in an ordinary window
+//!   metaballs window [--battery]    run in an ordinary window
 //!   metaballs quit            stop the running wallpaper
 //!   metaballs set ...         change saved settings: --look id, --preset cat=id,
 //!                             --set key=value, --pause, --resume, --reset
@@ -15,10 +15,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config;
+#[cfg(any(windows, test))]
+mod coverage;
 #[cfg(windows)]
 mod install;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod runner;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod profile;
 mod settings;
 mod snapshot;
 #[cfg(windows)]
@@ -29,14 +33,14 @@ pub const REPO_URL: &str = "https://github.com/hveide/metaballs";
 /// What to paste into PowerShell to install or update.
 pub const INSTALL_COMMAND: &str = "irm https://raw.githubusercontent.com/hveide/metaballs/main/install.ps1 | iex";
 
-fn wallpaper(window: bool) -> Result<(), String> {
+fn wallpaper(window: bool, simulate_battery: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        win::run(window)
+        win::run(window, simulate_battery)
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
+        let _ = (window, simulate_battery);
         Err("the wallpaper host for this platform is not built yet".to_string())
     }
 }
@@ -51,8 +55,8 @@ fn main() {
         _ => {}
     }
     let result = match command {
-        None => wallpaper(false),
-        Some("window") => wallpaper(true),
+        None => wallpaper(false, false),
+        Some("window") => wallpaper(true, args[1..].iter().any(|a| a == "--battery")),
         Some("settings") => settings::run(),
         Some("open") => {
             #[cfg(windows)]

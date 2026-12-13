@@ -153,22 +153,24 @@ impl FluidSim {
             let czi = c / (gx * gy);
             for zc in (czi - 1).max(0)..=(czi + 1).min(gz - 1) {
                 for yc in (cyi - 1).max(0)..=(cyi + 1).min(gy - 1) {
-                    for xc in (cxi - 1).max(0)..=(cxi + 1).min(gx - 1) {
-                        let cc = ((zc * gy + yc) * gx + xc) as usize;
-                        for k in cell_start[cc]..cell_start[cc + 1] {
-                            let j = sorted[k as usize] as usize;
-                            if j <= i {
-                                continue;
-                            }
-                            let dx = x[i] - x[j];
-                            let dy = y[i] - y[j];
-                            let dz = z[i] - z[j];
-                            if dx * dx + dy * dy + dz * dz >= h2 || m >= cap {
-                                continue;
-                            }
-                            pair[m] = [i as u32, j as u32];
-                            m += 1;
+                    // Cells are sorted with x changing fastest. All three
+                    // neighboring x cells are one contiguous particle span.
+                    let row = (zc * gy + yc) * gx;
+                    let first = cell_start[(row + (cxi - 1).max(0)) as usize] as usize;
+                    let end = cell_start[(row + (cxi + 2).min(gx)) as usize] as usize;
+                    for &j in &sorted[first..end] {
+                        let j = j as usize;
+                        if j <= i {
+                            continue;
                         }
+                        let dx = x[i] - x[j];
+                        let dy = y[i] - y[j];
+                        let dz = z[i] - z[j];
+                        if dx * dx + dy * dy + dz * dz >= h2 || m >= cap {
+                            continue;
+                        }
+                        pair[m] = [i as u32, j as u32];
+                        m += 1;
                     }
                 }
             }

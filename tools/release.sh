@@ -12,7 +12,7 @@ repo=hveide/metaballs
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' engine/Cargo.toml | head -n 1)
 echo "Metaballs $version"
 
-(cd engine && cargo test -q -p metaballs-core -p metaballs && cargo build --release -p metaballs --target x86_64-pc-windows-gnu)
+(cd engine && cargo test -q -p metaballs-core -p metaballs-render -p metaballs && cargo build --release -p metaballs --target x86_64-pc-windows-gnu)
 mkdir -p dist
 cp engine/target/x86_64-pc-windows-gnu/release/metaballs.exe dist/metaballs.exe
 (cd dist && sha256sum metaballs.exe | cut -d' ' -f1 > metaballs.exe.sha256)

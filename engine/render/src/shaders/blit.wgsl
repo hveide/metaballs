@@ -1,7 +1,7 @@
 // Blit shaders:
 //  - `fs_mip`: linear downsample for the splat field texture's mip chain
 //  - `fs_present` / `fs_present_srgb`: scales the linear HDR scene target up to
-//    the display (5-tap Catmull-Rom when upscaling, 1-tap when 1:1), applies a
+//    the display (4-tap cubic B-spline when upscaling, 1-tap when 1:1), applies a
 //    gentle highlight shoulder, gamma encoding, and native-resolution
 //    Interleaved Gradient Noise dithering so dark gradients never band.
 
@@ -64,16 +64,6 @@ fn sample_bicubic(uv: vec2f, tex_size: vec2f) -> vec3f {
   return mix(mix(c00, c10, g1.x), mix(c01, c11, g1.x), g1.y);
 }
 
-// Identity up to 0.82 (preserves exact preset colours), then C1-smooth rolloff
-// toward 1.0 so bright highlights never flat-clip or shift hue.
-fn soft_clip(c: vec3f) -> vec3f {
-  let t = 0.82;
-  let s = 1.0 - t;
-  let ex = max(c - vec3f(t), vec3f(0.0));
-  let mapped = vec3f(t) + (s * ex) / (vec3f(s) + ex);
-  return min(c, mapped);
-}
-
 fn present_rgb(in: BlitOut) -> vec3f {
   var c = vec3f(0.0);
   if (P.upscale > 0.5) {
@@ -81,12 +71,7 @@ fn present_rgb(in: BlitOut) -> vec3f {
   } else {
     c = textureSampleLevel(src_tex, src_smp, in.uv, 0.0).rgb;
   }
-  c = soft_clip(max(c, vec3f(0.0)));
-  var o = min(sqrt(c) * P.brightness, vec3f(1.0));
-  // Interleaved Gradient Noise dither at native screen resolution: invisible
-  // blue-noise-like pattern that eliminates 8-bit gradient banding.
-  let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2f(0.06711056, 0.00583715))));
-  return clamp(o + (ign - 0.5) / 255.0, vec3f(0.0), vec3f(1.0));
+  return display_rgb(c, P.brightness, in.pos.xy);
 }
 
 @fragment

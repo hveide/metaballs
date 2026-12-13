@@ -17,7 +17,7 @@
 struct SplatOut {
   @builtin(position) pos: vec4f,
   @location(0) q: vec2f,
-  @location(1) data: vec3f, // heat, z, radius
+  @location(1) @interpolate(flat) data: vec3f, // heat, exp(k z), radius
 }
 
 @vertex
@@ -25,7 +25,7 @@ fn vs_splat(@builtin(vertex_index) vi: u32, @location(0) ball: vec4f, @location(
   let c = vec2f(f32(vi & 1u), f32((vi >> 1u) & 1u)) * 2.0 - 1.0;
   var o: SplatOut;
   o.q = c;
-  o.data = vec3f(heat, ball.z, ball.w);
+  o.data = vec3f(heat, exp(G.e1.x * ball.z), ball.w);
   let p = ball.xy + c * ball.w * G.e2.y;
   o.pos = vec4f(p / G.ext, 0.0, 1.0);
   return o;
@@ -35,7 +35,7 @@ fn vs_splat(@builtin(vertex_index) vi: u32, @location(0) ball: vec4f, @location(
 fn fs_splat(in: SplatOut) -> @location(0) vec4f {
   let w = max(1.0 - dot(in.q, in.q), 0.0);
   let g = w * w * w; // smooth bump, exactly zero at the sprite edge
-  return vec4f(g, g * in.data.x, g * exp(G.e1.x * in.data.y), g * in.data.z);
+  return vec4f(g, g * in.data.x, g * in.data.y, g * in.data.z);
 }
 
 @group(1) @binding(0) var field_tex: texture_2d<f32>;
@@ -95,8 +95,7 @@ fn sample_field_bspline(w: vec2f, fsize: vec2f, tw: f32) -> FieldSample {
   return FieldSample(val, dx * inv_tw, dy * inv_tw);
 }
 
-@fragment
-fn fs_compose(in: VsOut) -> @location(0) vec4f {
+fn scene_color(in: VsOut) -> vec3f {
   let fsize = G.e0.xy;
   let tw = G.e0.z;
   let thresh = G.e0.w;
@@ -116,7 +115,7 @@ fn fs_compose(in: VsOut) -> @location(0) vec4f {
       let sh_w = w + G.light.xy * (0.14 * zoom);
       hf = field_lod(sh_w, min(lod * 0.45, 2.0)).r / max(thresh, 1e-5);
     }
-    return finish(halo(bg(w), hf));
+    return halo(bg(w), hf);
   }
 
   let fs = sample_field_bspline(w, fsize, tw);
@@ -134,7 +133,7 @@ fn fs_compose(in: VsOut) -> @location(0) vec4f {
       let sh_w = w + G.light.xy * (0.14 * zoom);
       hf = field_lod(sh_w, min(lod * 0.45, 2.0)).r / max(thresh, 1e-5);
     }
-    return finish(halo(bg(w), hf));
+    return halo(bg(w), hf);
   }
 
   let Rc = max(R, thresh * 1.0001);
@@ -175,12 +174,12 @@ fn fs_compose(in: VsOut) -> @location(0) vec4f {
   let surf = shade(p, n, vec3f(0.0, 0.0, 1.0), heat, 1.0);
 
   if (alpha >= 0.999) {
-    return finish(surf);
+    return surf;
   }
   var hf = R / max(thresh, 1e-5);
   if (G.mat_d.y < 0.0) {
     let sh_w = w + G.light.xy * (0.14 * zoom);
     hf = field_lod(sh_w, min(lod * 0.45, 2.0)).r / max(thresh, 1e-5);
   }
-  return finish(mix(halo(bg(w), hf), surf, alpha));
+  return mix(halo(bg(w), hf), surf, alpha);
 }

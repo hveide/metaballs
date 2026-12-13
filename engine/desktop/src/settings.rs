@@ -3,7 +3,8 @@
 //! picks up within half a second.
 
 use crate::config::{self, AppSettings, Config};
-use crate::runner::target_fps;
+use crate::profile;
+use crate::runner::PowerPlan;
 use eframe::egui;
 use metaballs_core::params::{Control, ControlKind};
 use metaballs_core::{presets, EngineKind, Scene};
@@ -28,7 +29,7 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     }
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon-64.rgba").to_vec(), width: 64, height: 64 };
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_icon(std::sync::Arc::new(icon))
@@ -37,6 +38,12 @@ pub fn run() -> Result<(), String> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // Opening the settings window must not wake the discrete GPU by default.
+    if Config::load().app.low_power_gpu {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+            setup.power_preference = wgpu::PowerPreference::LowPower;
+        }
+    }
     eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(App::new(cc)?)))).map_err(|e| e.to_string())
 }
 
@@ -51,10 +58,14 @@ struct Preview {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Live {
+    pid: u32,
+    layout: String,
+    profile: profile::Status,
     version: String,
     state: String,
     fps: f32,
     actual_fps: f32,
+    sample_seconds: f64,
     cpu_percent: f32,
     mem_mb: f32,
     uptime: f64,
@@ -74,6 +85,7 @@ struct LiveScreen {
     /// Extra downscale chosen to stay inside the GPU budget.
     scale: f32,
     dpi_scale: f32,
+    compositor_scales: bool,
     gpu_ms: f32,
     covered: bool,
 }
@@ -102,6 +114,8 @@ struct App {
     software: bool,
     start: Instant,
     last_frame: f64,
+    next_preview: f64,
+    on_battery: bool,
     was_down: bool,
     /// Wallpaper process state, refreshed once a second.
     running: bool,
@@ -111,6 +125,9 @@ struct App {
     /// GPU load and CPU use over the last minute and a half, in percent.
     history: VecDeque<[f32; 2]>,
     last_status: f64,
+    duration: u32,
+    profile_request: Option<(bool, f64)>,
+    profile_error: Option<String>,
     /// "Copied" confirmation: which button, and until when.
     copied: Option<(&'static str, f64)>,
 }
@@ -139,18 +156,23 @@ impl App {
             software: rs.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             start: Instant::now(),
             last_frame: 0.0,
+            next_preview: 0.0,
+            on_battery: false,
             was_down: false,
             running: false,
             autostart: false,
             live: None,
             history: VecDeque::new(),
             last_status: -10.0,
+            duration: 120,
+            profile_request: None,
+            profile_error: None,
             copied: None,
         })
     }
 
     fn refresh_status(&mut self, now: f64) {
-        if now - self.last_status < 1.0 {
+        if now - self.last_status < if self.profile_request.is_some() { 0.2 } else { 1.0 } {
             return;
         }
         self.last_status = now;
@@ -159,6 +181,7 @@ impl App {
         {
             self.running = crate::win::wallpaper_running();
             self.autostart = crate::win::autostart_enabled();
+            self.on_battery = crate::win::on_battery();
         }
         #[cfg(not(windows))]
         {
@@ -167,11 +190,23 @@ impl App {
         }
         let live: Option<Live> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
         if let Some(l) = &live {
-            if self.live.as_ref().is_none_or(|old| old.uptime != l.uptime) && self.running {
+            #[cfg(windows)]
+            if !self.running && l.layout == "Window" {
+                self.running = crate::win::has_profile_host(l.pid);
+            }
+            if self.live.as_ref().is_none_or(|old| old.uptime != l.uptime) && self.running && l.sample_seconds >= 0.25 {
                 self.history.push_back([l.gpu_load(), l.cpu_percent]);
                 while self.history.len() > HISTORY {
                     self.history.pop_front();
                 }
+            }
+        }
+        if let Some((active, requested)) = self.profile_request {
+            if live.as_ref().is_some_and(|l| l.profile.active == active || l.profile.error.is_some()) {
+                self.profile_request = None;
+            } else if now - requested > 5.0 {
+                self.profile_request = None;
+                self.profile_error = Some("The wallpaper did not confirm the request. Check that it is running the same version.".into());
             }
         }
         self.live = live;
@@ -187,6 +222,19 @@ impl App {
 
     fn preview(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, now: f64) {
         let rect = ui.available_rect_before_wrap();
+        // The preview is a second renderer. Don't let it compete with the
+        // wallpaper while measuring it, even when changing tabs.
+        if self.running && self.live.as_ref().is_some_and(|l| l.profile.active) {
+            ui.allocate_rect(rect, egui::Sense::hover());
+            if let Some(preview) = &self.preview {
+                let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                ui.painter().image(preview.id, rect, uv, egui::Color32::WHITE);
+            }
+            ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(138));
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Preview paused during recording", egui::FontId::proportional(17.0), egui::Color32::WHITE);
+            ui.ctx().request_repaint_after(Duration::from_millis(if self.profile_request.is_some() { 200 } else { 1000 }));
+            return;
+        }
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let Some(rs) = frame.wgpu_render_state() else { return };
         let ppp = ui.ctx().pixels_per_point();
@@ -213,6 +261,7 @@ impl App {
                 }
                 None => egui_renderer.register_native_texture(&rs.device, &view, wgpu::FilterMode::Linear),
             };
+            self.next_preview = now;
             self.preview = Some(Preview { w, h, view, id });
             self.scene.set_size(w as f32, h as f32);
         }
@@ -236,24 +285,28 @@ impl App {
             pointer.release(now, false);
         }
         self.was_down = down;
-        let idle = pointer.idle(now);
+        let idle = if pointer.down { 0.0 } else { pointer.idle(now) };
 
         let p = &self.cfg.state.params;
-        let fps = target_fps(p, idle, false, self.software);
-        let dt = crate::runner::stabilize_dt(now - self.last_frame, fps);
-        self.last_frame = now;
-        self.scene.advance(dt, now, p);
+        let plan = PowerPlan::new(p, self.on_battery, self.cfg.app.battery_economy);
+        let fps = plan.fps(p, idle, self.software);
         let preview = self.preview.as_ref().expect("created above");
-        let internal = internal_size(p, w, h, ppp, if self.software { 0.4 } else { 1.0 });
-        self.renderer.render(&mut self.view, &self.scene.frame, p, internal, &preview.view, PREVIEW_FORMAT);
+        // UI input (including moving the cursor over the controls) can cause
+        // repaints at monitor refresh rate. Reuse the last texture in between.
+        if now >= self.next_preview {
+            let dt = crate::runner::stabilize_dt(now - self.last_frame, fps);
+            self.last_frame = now;
+            let interval = 1.0 / f64::from(fps);
+            self.next_preview = if now - self.next_preview >= interval { now + interval } else { self.next_preview + interval };
+            self.scene.advance(dt, now, p);
+            let scale = if self.software { 0.4 } else { plan.scale(p, (w, h), ppp) };
+            let internal = internal_size(p, w, h, ppp, scale);
+            self.renderer.render(&mut self.view, &self.scene.frame, p, internal, &preview.view, PREVIEW_FORMAT);
+        }
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         ui.painter().image(preview.id, rect, uv, egui::Color32::WHITE);
 
-        if fps >= 55.0 {
-            ui.ctx().request_repaint();
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_secs_f32(1.0 / fps));
-        }
+        ui.ctx().request_repaint_after(Duration::from_secs_f64((self.next_preview - now).max(0.0)));
     }
 
     // ------------------------------------------------------------ controls
@@ -398,6 +451,71 @@ impl App {
         let _ = ui;
     }
 
+    fn profile_controls(&mut self, ui: &mut egui::Ui, live: &Live) {
+        let rec = &live.profile;
+        let mut command = None;
+        ui.horizontal(|ui| {
+            let label = if self.profile_request.is_some() { "Waiting…" } else if rec.active { "Stop and save" } else { "Record profile" };
+            let button = egui::Button::new(label).min_size(egui::vec2(115.0, 27.0));
+            if ui.add_enabled(self.profile_request.is_none(), button).clicked() {
+                command = Some(if rec.active { 0 } else { self.duration });
+            }
+            if rec.active {
+                let remaining = (f64::from(rec.duration) - rec.elapsed).ceil().max(0.0) as u32;
+                let color = if ui.visuals().dark_mode { egui::Color32::from_rgb(255, 158, 85) } else { egui::Color32::from_rgb(161, 67, 12) };
+                ui.colored_label(color, format!("Recording   {}:{:02} left", remaining / 60, remaining % 60));
+                if ui.button("Minimize").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            } else {
+                for (seconds, label) in profile::DURATIONS.into_iter().zip(["30 s", "2 min", "5 min"]) {
+                    ui.selectable_value(&mut self.duration, seconds, label);
+                }
+            }
+        });
+        if let Some(seconds) = command {
+            self.profile_error = None;
+            #[cfg(windows)]
+            let sent = crate::win::request_profile(live.pid, seconds);
+            #[cfg(not(windows))]
+            let sent = false;
+            if sent {
+                self.profile_request = Some((seconds != 0, self.start.elapsed().as_secs_f64()));
+                self.last_status = -10.0;
+            } else {
+                self.profile_error = Some("Could not reach the Windows wallpaper process.".into());
+            }
+        }
+        if let Some(err) = self.profile_error.as_ref().or(rec.error.as_ref()) {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+        if rec.active {
+            let frac = (rec.elapsed / f64::from(rec.duration.max(1))).clamp(0.0, 1.0);
+            ui.add(egui::ProgressBar::new(frac as f32).desired_height(4.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{} frames  ·  {} GPU samples  ·  {} late", rec.frames, rec.probes, rec.late));
+                if let Some(p95) = rec.p95_ms {
+                    ui.label(format!("p95 {p95:.1} ms")).on_hover_text("95th percentile of frame intervals in the last sample");
+                }
+            });
+            ui.weak("Minimize Settings to expose the desktop. Recording continues if you close this window.");
+        } else if !rec.file.is_empty() {
+            ui.label(format!("{}  ·  {:.0} s  ·  {} frames", if rec.error.is_some() { "Partial log" } else { "Saved" }, rec.elapsed, rec.frames));
+            ui.label(&rec.file);
+            let folder = config::dir().join(profile::DIRECTORY);
+            ui.horizontal(|ui| {
+                #[cfg(windows)]
+                if ui.button("Open log folder").clicked() {
+                    crate::win::open_folder(&folder);
+                }
+                self.copy_button(ui, "profile", "Copy file path", || folder.join(&rec.file).display().to_string());
+            });
+        } else {
+            ui.weak("Saves frame timings, hardware, power and settings to a local JSONL file. Nothing is uploaded.");
+        }
+        ui.separator();
+    }
+
     fn performance(&mut self, ui: &mut egui::Ui) {
         let Some(live) = self.live.clone().filter(|_| self.running) else {
             ui.horizontal(|ui| {
@@ -406,6 +524,7 @@ impl App {
             });
             return;
         };
+        self.profile_controls(ui, &live);
         let p = self.cfg.state.params.clone();
         let load = live.gpu_load();
         let screen = live.screens.iter().find(|s| !s.covered).or(live.screens.first()).cloned().unwrap_or_default();
@@ -434,8 +553,11 @@ impl App {
                     100.0 * pixels(screen.internal) / pixels(screen.size)
                 ),
             );
-            if screen.scale < 0.995 {
+            if screen.scale < 0.995 && screen.internal[0] != 0 {
                 row(ui, "Auto scale", format!("lowered to {:.0}% to stay in budget", screen.scale * 100.0));
+            }
+            if screen.compositor_scales && screen.internal != screen.size {
+                row(ui, "Upscaling", "Windows compositor".into());
             }
             row(ui, "GPU time per frame", format!("{:.2} ms", screen.gpu_ms));
             if live.software {
@@ -491,6 +613,10 @@ impl App {
             ui.weak("This computer or session has no usable GPU, so the picture is drawn by the processor at 10 frames a second and a low resolution. The Power presets have little effect here.");
             return;
         }
+        if screen.internal.contains(&0) || screen.gpu_ms <= 0.0 {
+            ui.weak("Power estimates appear after the first timed frame.");
+            return;
+        }
         ui.label("Estimated GPU load by Power preset");
         ui.add_space(2.0);
         let Some(power) = presets().category("power") else { return };
@@ -501,13 +627,15 @@ impl App {
             for preset in &power.presets {
                 let mut q = p.clone();
                 q.patch(&preset.p);
-                let (w, h) = internal_size(&q, screen.size[0].max(1), screen.size[1].max(1), screen.dpi_scale.max(0.5), 1.0);
+                let plan = PowerPlan::new(&q, live.on_battery, self.cfg.app.battery_economy);
+                let scale = plan.scale(&q, (screen.size[0], screen.size[1]), screen.dpi_scale);
+                let (w, h) = internal_size(&q, screen.size[0].max(1), screen.size[1].max(1), screen.dpi_scale.max(0.5), scale);
                 let mut ms = screen.gpu_ms * (w as f32 * h as f32) / pixels(screen.internal);
                 if q.effective_engine() == EngineKind::Raymarch && p.steps > 0.0 {
                     // More march steps only matter near silhouettes; count half of the change.
                     ms *= 1.0 + 0.5 * (q.steps / p.steps - 1.0);
                 }
-                let fps = if live.on_battery && q.auto_saver { q.fps.min(20.0) } else { q.fps };
+                let fps = plan.fps(&q, f64::MAX, false);
                 let is_selected = selected.as_deref() == Some(preset.id.as_str());
                 if ui.add(egui::Button::new(preset.name.as_str()).selected(is_selected).min_size(egui::vec2(84.0, 0.0))).clicked() {
                     choice = Some(preset.id.clone());
@@ -529,7 +657,11 @@ impl App {
         }
         ui.add_space(4.0);
         if live.on_battery && p.auto_saver {
-            ui.weak("On battery the frame rate is capped at 20.");
+            ui.weak(if self.cfg.app.battery_economy {
+                "On battery, up to 20 fps during interaction and 15 fps after 8 seconds of inactivity. Estimates use the idle rate."
+            } else {
+                "On battery the frame rate is capped at 20."
+            });
         }
         ui.weak("Scaled from the frame time measured now, by pixel count and frame rate. Slab is the cheapest renderer, Raymarch the costliest.");
     }
@@ -573,11 +705,14 @@ impl App {
             ui.weak("The wallpaper host for this platform is not built yet. The preview and settings work.");
             ui.separator();
         }
+        let auto_saver = self.cfg.state.params.auto_saver;
         let a: &mut AppSettings = &mut self.cfg.app;
         ui.checkbox(&mut a.paused, "Pause");
-        ui.checkbox(&mut a.pause_when_covered, "Pause while a window covers the desktop");
+        ui.checkbox(&mut a.pause_when_covered, "Pause when windows cover the desktop");
         ui.checkbox(&mut a.pause_on_battery, "Pause on battery");
         ui.checkbox(&mut a.pause_on_battery_saver, "Pause in battery saver");
+        ui.add_enabled(auto_saver, egui::Checkbox::new(&mut a.battery_economy, "Extra savings on battery"))
+            .on_hover_text("With the Power tab's battery cap on, use 15 fps when idle, limit adaptive resolution and let Windows scale the image on Direct3D.");
         ui.checkbox(&mut a.primary_only, "Main screen only");
         ui.checkbox(&mut a.low_power_gpu, "Use the low-power GPU").on_hover_text("On laptops with two GPUs, the built-in one uses less battery");
         ui.separator();

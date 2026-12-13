@@ -291,7 +291,8 @@ impl Scene {
         self.sim_dirty = true;
     }
 
-    fn ensure_sim(&mut self, p: &Params) {
+    fn ensure_sim(&mut self) {
+        let p = &self.resolved;
         if self.sim_kind != p.sim {
             self.sim = create_sim(p.sim);
             self.sim_kind = p.sim;
@@ -307,9 +308,8 @@ impl Scene {
     /// seconds on the same clock the pointer was fed with.
     pub fn advance(&mut self, dt: f32, now: f64, p: &Params) {
         self.sync(p);
-        let p = self.resolved.clone();
-        let p = &p;
-        self.ensure_sim(p);
+        self.ensure_sim();
+        let p = &self.resolved;
         self.pointer.update(dt, now, p);
         self.cam_phase = (self.cam_phase + dt * 0.11 * p.sway_speed) % (std::f32::consts::TAU * 100.0);
         self.camera = Camera::new(p, self.frame.ax, self.frame.ay, self.cam_phase);
@@ -330,27 +330,27 @@ impl Scene {
         }
         self.backdrop.advance(sim_dt, p);
 
-        self.update_rig(dt, p);
+        self.update_rig(dt);
         (self.pointer.x, self.pointer.y, self.pointer.vx, self.pointer.vy) = on_screen;
-        self.build(p);
+        self.build();
     }
 
     /// Rebuild `frame` without advancing time (after a parameter or size change
     /// while paused).
     pub fn rebuild(&mut self, p: &Params) {
         self.sync(p);
-        let p = self.resolved.clone();
-        let p = &p;
-        self.ensure_sim(p);
+        self.ensure_sim();
+        let p = &self.resolved;
         if self.sim.out().n == 0 {
             self.sim.step(0.0, p, self.bounds, &self.pointer);
         }
         self.camera = Camera::new(p, self.frame.ax, self.frame.ay, self.cam_phase);
-        self.update_rig(0.0, p);
-        self.build(p);
+        self.update_rig(0.0);
+        self.build();
     }
 
-    fn update_rig(&mut self, dt: f32, p: &Params) {
+    fn update_rig(&mut self, dt: f32) {
+        let p = &self.resolved;
         let ptr = &self.pointer;
         // Key light: fixed, or steered by the pointer.
         let follow = p.light_follow > 0.0 && ptr.inside;
@@ -386,7 +386,8 @@ impl Scene {
         self.blob_r += (target - self.blob_r) * (1.0 - (-5.0 * dt).exp());
     }
 
-    fn build(&mut self, p: &Params) {
+    fn build(&mut self) {
+        let p = &self.resolved;
         let engine = p.effective_engine();
         let cap = if engine == EngineKind::Splat { MAX_PARTICLES } else { MAX_BALLS };
         let o = self.sim.out();

@@ -397,6 +397,23 @@ fn pointer_acts_like_the_lab() {
 }
 
 #[test]
+fn steady_scene_frames_do_not_allocate() {
+    for look in &presets().looks {
+        let mut state = metaballs_core::State::fresh();
+        state.apply_look(&look.id);
+        let mut scene = metaballs_core::Scene::new(&state.params);
+        scene.set_size(1920.0, 1080.0);
+        scene.advance(1.0 / 30.0, 0.0, &state.params);
+        let before = allocations();
+        for i in 1..=30 {
+            scene.advance(1.0 / 30.0, i as f64 / 30.0, &state.params);
+        }
+        scene.rebuild(&state.params);
+        assert_eq!(allocations() - before, 0, "{} allocates while animating", look.id);
+    }
+}
+
+#[test]
 fn steps_do_not_allocate() {
     let before = allocations();
     drop(std::hint::black_box(vec![0u8; 64]));

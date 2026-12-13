@@ -13,7 +13,7 @@ use std::time::SystemTime;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
-    /// Stop rendering while a maximized or full-screen window hides the desktop.
+    /// Stop rendering while one or more windows hide the desktop.
     pub pause_when_covered: bool,
     /// Stop rendering while the system's battery saver is on.
     pub pause_on_battery_saver: bool,
@@ -23,13 +23,15 @@ pub struct AppSettings {
     pub primary_only: bool,
     /// Ask for the integrated GPU on machines with two.
     pub low_power_gpu: bool,
+    /// When the battery cap is on, also reduce idle cadence and presentation cost.
+    pub battery_economy: bool,
     /// Rendering stopped by the user.
     pub paused: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { pause_when_covered: true, pause_on_battery_saver: true, pause_on_battery: false, primary_only: false, low_power_gpu: true, paused: false }
+        AppSettings { pause_when_covered: true, pause_on_battery_saver: true, pause_on_battery: false, primary_only: false, low_power_gpu: true, battery_economy: true, paused: false }
     }
 }
 
@@ -184,7 +186,7 @@ mod tests {
         // Missing sections and unknown keys fall back to defaults instead of failing.
         let partial = Config::from_json(r#"{"params":{"blend":0.9,"notAKey":1},"app":{"paused":true,"future":3}}"#).unwrap();
         assert_eq!(partial.state.params.blend, 0.9);
-        assert!(partial.app.paused && partial.app.pause_when_covered);
+        assert!(partial.app.paused && partial.app.pause_when_covered && partial.app.battery_economy);
         assert!(Config::from_json("not json").is_none());
     }
 }

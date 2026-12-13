@@ -28,18 +28,42 @@ by itself whenever you sign in.
 | Looks | Fourteen ready-made combinations. Start here. |
 | General | Blob size, blob amount, speed and brightness. These stay as you set them when you pick another look. |
 | Camera | Zoom, position, viewing angle, and a slow automatic orbit. Also kept across looks. |
-| Performance | What the wallpaper costs right now (frame rate, resolution, GPU and CPU load, battery draw) and an estimate for each Power preset. Click a preset to switch to it. |
+| Performance | Live frame rate, resolution, GPU and CPU load, battery draw, cost estimates for the Power presets and a button to record a profile. |
 | Wallpaper | Start with Windows, pause rules (covered desktop, battery, battery saver), main screen only, which GPU to use, version, update command. |
 | Fine-tune row | Every detail of a look: simulation, far layer, renderer, material, colors, pointer interaction, tuning and power. Each tab has presets and sliders. |
 
 Changes apply to the wallpaper as you make them.
 
+### Record a performance log
+
+In **Performance**, choose **30 s**, **2 min** or **5 min** and click **Record
+profile**. Minimize Settings to leave the wallpaper visible. The preview pauses
+during recording. The wallpaper saves the log automatically, even if you close
+Settings. **Stop and save** ends the run early.
+
+Use **Open log folder** to find the newest `.jsonl` file in
+`%APPDATA%\Metaballs\Profiles`. The file contains hardware, settings, timing
+and power data. Nothing is uploaded. You decide whether to share it.
+See the [laptop test guide](docs/power.md#record-a-profile) for a suggested run.
+
 ### Battery
 
-The wallpaper draws nothing while the screen is locked or off, while battery saver is on,
-or while a maximized or full-screen window hides the desktop. On battery it caps itself at
-20 frames a second; "Pause on battery" in the Wallpaper tab stops it completely. For the
-lowest cost pick **Saver** in the Performance tab.
+By default, the wallpaper stops drawing when you lock the screen, turn off the
+display or enable battery saver. It also skips each monitor covered by a maximized
+window or a group of snapped windows.
+
+On battery, the wallpaper runs at up to 20 fps during interaction and up to 15 fps
+after eight seconds without interaction. It also limits the resolution of adaptive
+presets and lets Windows enlarge the picture on Direct3D 12. Plugging in restores
+the usual settings.
+
+- For smoother motion and the usual upscaling filter on battery, clear **Wallpaper
+  → Extra savings on battery**. The 20 fps cap still applies.
+- To use your regular settings on battery, turn off **Power → Cap at 20 fps on battery**.
+- For the lowest cost while still animating, pick **Saver** in Performance.
+  **Wallpaper → Pause on battery** stops drawing completely.
+
+See the [measurements and laptop test instructions](docs/power.md).
 
 ### If something goes wrong
 
@@ -74,13 +98,14 @@ release is all an update needs. To try an installer change before publishing, se
 `engine/` is the wallpaper: Rust and wgpu (Direct3D 12 on Windows,
 Vulkan on Linux and, later, Android). It is a port of the lab, not a rewrite of
 the ideas: same simulations, same three renderers, same far layer, same
-presets. A matched frame differs from the lab's by at most 1/255 per channel
-(4/255 for the splat renderer). The General and Camera settings exist only
-here; at their defaults they change nothing, so the comparison still holds.
+presets. The native renderer uses a faster surface search, different silhouette
+antialiasing and a lower resolution for soft backgrounds. Compare the lab and
+native versions for appearance and movement. Pixel values can differ, especially
+at overlaps. The General and Camera settings exist only in the native version.
 
 | Crate | What it holds |
 |---|---|
-| `core` | Parameters, presets, simulations, pointer, scene. No GPU or OS code, so it is what Android will reuse as is. |
+| `core` | Parameters, presets, simulations, pointer, scene. No GPU or OS code; every platform uses it as is. |
 | `render` | The wgpu renderer and the WGSL shaders (`render/src/shaders`). |
 | `desktop` | The `metaballs` program: Windows wallpaper host, settings window, snapshot tool. |
 
@@ -94,7 +119,8 @@ which is compiled into the program.
 cd engine
 cargo build --release -p metaballs                                  # Linux
 cargo build --release -p metaballs --target x86_64-pc-windows-gnu   # Windows .exe (needs mingw-w64)
-cargo test -p metaballs-core -p metaballs
+cargo test -p metaballs-core -p metaballs-render -p metaballs
+cargo test -p metaballs gpu_switches -- --ignored  # needs a GPU
 ```
 
 The Windows program is the single file
@@ -108,17 +134,18 @@ The Windows program is the single file
 | `metaballs settings` | Settings window with a live preview. Works on Linux too. |
 | `metaballs open` | Start the wallpaper if it is not running, then open settings (the Start menu shortcut). |
 | `metaballs install`, `metaballs uninstall [--quiet]` | Register or remove the copy being run. `install.ps1` and Settings > Apps call these. |
-| `metaballs window` | The wallpaper in an ordinary window (Windows). |
+| `metaballs window [--battery]` | Test in an ordinary window on Windows. The flag simulates unplugging. |
 | `metaballs quit` | Stop the running wallpaper (Windows). |
 | `metaballs set [--look id] [--preset cat=id] [--set key=value] [--pause] [--resume] [--reset]` | Change the saved settings; a running wallpaper follows. |
-| `metaballs snapshot --out f.png [--look id] [--preset cat=id] [--set key=value] [--size WxH] [--advance s] [--bench n]` | Render one frame without a window. |
+| `metaballs snapshot --out f.png [--look id] [--preset cat=id] [--set key=value] [--size WxH] [--advance s] [--bench n] [--battery] [--compositor]` | Render one frame without a window. See [benchmark flags](docs/power.md). |
 
 The settings window writes `config.json` (`%APPDATA%\Metaballs` on Windows,
 `~/.config/metaballs` on Linux); the wallpaper notices the change within half a
 second. The wallpaper also writes `metaballs.log` (the previous run is kept as
 `metaballs.log.1`) and `status.json` (state, frame rate, resolution, GPU time,
 CPU, memory, battery) to the same folder: once a second while the settings
-window is open, every five seconds otherwise.
+window is open or a profile is recording, every five seconds otherwise. While locked or with the display
+off it can sleep for 30 seconds between checks. System messages still wake it.
 
 The camera is not in the shaders. Blobs are spheres, so the scene turns, scales
 and shifts their centres before handing them to a renderer (`Camera` in
@@ -133,15 +160,19 @@ itself, at most three times in a row. `METABALLS_TEST_CRASH=panic:5` (or
 - Nothing is drawn while the session is locked or disconnected, the display is
   off, battery saver is on (or, as a setting, on battery at all), or it is
   paused from the tray.
-- A monitor whose desktop is hidden by a maximized or full-screen window is
-  skipped.
+- One window scan covers all monitors. The host subtracts visible window rectangles
+  from each monitor's work area, so tiling multiple windows also pauses rendering.
 - Frames are timed with a high-resolution waitable timer; between frames the
   process sleeps and does not raise the system timer rate.
-- The integrated GPU is requested on machines with two GPUs (a setting).
-- The scene is drawn at a reduced internal resolution and scaled up in one
-  pass; once a second one frame is timed, and the resolution drops if the GPU
-  is busier than the budget in the Power tab.
-- On battery the frame rate is capped at 20 (a setting in the Power tab).
+- Both the wallpaper and settings preview request the low-power GPU by default.
+- Raymarch and Slab use a low-resolution HDR pass for the background, glow and
+  shadows. The foreground checks only the blobs that can affect each screen region.
+- The GPU budget in the Power tab can lower the internal resolution further.
+  A timestamp query measures one frame roughly once a second on supported GPUs.
+- Extra battery savings limit idle frame rate and adaptive pixel count. With a
+  normal DXGI window, the compositor stretches the smaller swapchain. The renderer
+  can write the finished image straight to it without a separate full-screen pass.
+  Vulkan and the optional DirectComposition visual retain the app's upscaler.
 - Without a GPU (a VM, some remote sessions) it falls back to 10 fps at a
   much lower resolution and lets Windows stretch the image.
 
@@ -179,8 +210,6 @@ output. `vm/lib.ps1` has helpers to fetch the current build into
 
 #### Not built yet
 
-- Android: `core` and `render` are ready to be used from a
-  `WallpaperService`; nothing Android-specific exists yet.
 - Linux wallpaper host. The settings window and preview work on Linux.
 - The program is not code-signed.
 

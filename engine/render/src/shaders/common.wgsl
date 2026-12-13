@@ -30,9 +30,10 @@ struct Globals {
   e0: vec4f,           // renderer-specific, see each shader
   e1: vec4f,
   e2: vec4f,
-  post: vec4f,         // brightness, upscale flag (>0.5 enables bicubic present), unused, unused
+  post: vec4f,         // brightness, unused, unused, unused
   balls: array<vec4f, 24>, // x, y, z, radius
-  heat: array<vec4f, 24>,  // x = heat, y = support radius R, z = 1/R^2, w = 1/R^3
+  heat: array<vec4f, 24>,  // x = heat, y = support radius R, z = 1/R^2, w = 6/R
+  strips: array<vec4u, 32>,
 }
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -211,9 +212,14 @@ fn bg(w: vec2f) -> vec3f {
   return c;
 }
 
-// Scene renders in linear HDR (Rgba16Float); tone rolloff, gamma and native-res
-// dithering happen in the present pass (blit.wgsl) so upscaling is linear and
-// dark gradients never band.
-fn finish(c: vec3f) -> vec4f {
-  return vec4f(max(c, vec3f(0.0)), 1.0);
+// The renderer supplies scene_color. Keep HDR through the upscale, or
+// encode directly into an unorm target when no resampling is needed.
+@fragment
+fn fs_scene(in: VsOut) -> @location(0) vec4f {
+  return vec4f(max(scene_color(in), vec3f(0.0)), 1.0);
+}
+
+@fragment
+fn fs_direct(in: VsOut) -> @location(0) vec4f {
+  return vec4f(display_rgb(scene_color(in), G.post.x, in.pos.xy), 1.0);
 }

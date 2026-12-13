@@ -4,15 +4,20 @@
 //! Power rules, in order of how much they save:
 //!  - nothing is rendered while the session is locked or disconnected, the
 //!    display is off, the user paused it, or battery saver is on
-//!  - a monitor whose desktop is hidden by a maximized or full-screen window
-//!    is skipped
+//!  - skip monitors hidden by one or more windows
 //!  - frames are timed with a high-resolution waitable timer, so the process
 //!    sleeps between frames without raising the system timer rate
-//!  - on battery the frame rate is capped (see `runner::target_fps`)
+//!  - on battery the frame rate is capped (see `runner::PowerPlan`)
 
 use crate::config::{self, Config};
+use crate::coverage::{Coverage, Rect};
+mod telemetry;
+
 use crate::info;
-use crate::runner::{stabilize_dt, target_fps, Engine, Output, Shown};
+use crate::profile::{self, Recorder};
+use metaballs_render::output::FrameTimings;
+use serde_json::json;
+use crate::runner::{stabilize_dt, Engine, Output, PowerPlan, Shown};
 use metaballs_render::Gpu;
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
@@ -22,7 +27,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWM_TIMING_INFO};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWM_TIMING_INFO};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -41,6 +46,9 @@ const CONTROL_CLASS: &str = "MetaballsControl";
 const MUTEX_NAME: &str = "Local\\MetaballsWallpaper";
 const SETTINGS_MUTEX: &str = "Local\\MetaballsSettings";
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_PROFILE: u32 = WM_APP + 2;
+const NO_REQUEST: u32 = u32::MAX;
+static PROFILE_REQUEST: AtomicU32 = AtomicU32::new(NO_REQUEST);
 const MENU_SETTINGS: usize = 1;
 const MENU_PAUSE: usize = 2;
 const MENU_QUIT: usize = 3;
@@ -224,6 +232,13 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             REATTACH.store(true, Ordering::Relaxed);
             0
         }
+        WM_PROFILE => {
+            let seconds = wparam as u32;
+            if seconds == 0 || profile::DURATIONS.contains(&seconds) {
+                PROFILE_REQUEST.store(seconds, Ordering::Relaxed);
+            }
+            0
+        }
         WM_TRAY => {
             match lparam as u32 & 0xFFFF {
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
@@ -307,13 +322,24 @@ unsafe fn tray_menu(hwnd: HWND) {
 
 // ---------------------------------------------------------------- what is on screen
 
-struct CoverQuery {
-    monitor: RECT,
-    covered: bool,
+fn bounds(r: RECT) -> Rect {
+    Rect { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+}
+
+/// Use the actual work area, including taskbars at the top or side.
+unsafe fn work_area(rect: &RECT) -> Rect {
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let monitor = MonitorFromRect(rect, MONITOR_DEFAULTTONULL);
+    if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+        bounds(info.rcWork)
+    } else {
+        bounds(*rect)
+    }
 }
 
 unsafe extern "system" fn check_cover(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let q = &mut *(lparam as *mut CoverQuery);
+    let screens = &mut *(lparam as *mut Vec<Coverage>);
     if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
         return 1;
     }
@@ -323,13 +349,15 @@ unsafe extern "system" fn check_cover(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     if ex & WS_EX_LAYERED != 0 {
         let (mut alpha, mut flags) = (255u8, 0u32);
-        if GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) != 0 && (flags & LWA_ALPHA != 0) && alpha < 16 {
-            return 1; // invisible layered overlays do not hide the desktop
+        if GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) == 0
+            || flags & LWA_COLORKEY != 0 || (flags & LWA_ALPHA != 0 && alpha < 255)
+        {
+            return 1; // do not count translucent overlays as opaque coverage
         }
     }
     // Store apps keep hidden "cloaked" windows around.
     let mut cloaked = 0u32;
-    DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &mut cloaked as *mut u32 as *mut c_void, 4);
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut c_void, 4);
     if cloaked != 0 {
         return 1;
     }
@@ -338,26 +366,25 @@ unsafe extern "system" fn check_cover(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return 1;
     }
     let mut r: RECT = std::mem::zeroed();
-    GetWindowRect(hwnd, &mut r);
-    let m = &q.monitor;
-    // A maximized window overhangs the monitor by its border, so "contains" covers
-    // both maximized and full-screen windows. The work area variant catches
-    // maximized windows that leave the taskbar showing.
-    let slack = 2;
-    let covers_width = r.left <= m.left + slack && r.right >= m.right - slack;
-    let covers_top = r.top <= m.top + slack;
-    let covers_most = r.bottom >= m.bottom - (m.bottom - m.top) / 8;
-    if covers_width && covers_top && covers_most {
-        q.covered = true;
-        return 0;
+    // GetWindowRect includes invisible resize borders, which would hide
+    // real gaps between two windows. Prefer the visible frame when available.
+    if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, (&mut r as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32) != 0 {
+        GetWindowRect(hwnd, &mut r);
     }
-    1
+    if r.left < r.right && r.top < r.bottom {
+        for screen in screens.iter_mut() {
+            screen.subtract(bounds(r));
+        }
+    }
+    (!screens.iter().all(Coverage::covered)) as BOOL
 }
 
-unsafe fn is_covered(monitor: &RECT) -> bool {
-    let mut q = CoverQuery { monitor: *monitor, covered: false };
-    EnumWindows(Some(check_cover), &mut q as *mut _ as LPARAM);
-    q.covered
+unsafe fn update_coverage(screens: &mut [Screen]) {
+    let mut areas: Vec<_> = screens.iter().map(|s| Coverage::new(work_area(&s.rect))).collect();
+    EnumWindows(Some(check_cover), &mut areas as *mut _ as LPARAM);
+    for (s, area) in screens.iter_mut().zip(areas) {
+        s.covered = area.covered();
+    }
 }
 
 /// Is the point over the bare desktop (icons or wallpaper), or over `own`?
@@ -380,6 +407,26 @@ struct Power {
     percent: Option<u8>,
 }
 
+fn pause_reason(cfg: &Config, power: &Power) -> Option<&'static str> {
+    if cfg.app.paused {
+        Some("paused")
+    } else if LOCKED.load(Ordering::Relaxed) {
+        Some("locked")
+    } else if DISPLAY_OFF.load(Ordering::Relaxed) || SUSPENDED.load(Ordering::Relaxed) {
+        Some("display off")
+    } else if cfg.app.pause_on_battery_saver && power.saver {
+        Some("battery saver")
+    } else if cfg.app.pause_on_battery && power.on_battery {
+        Some("on battery")
+    } else {
+        None
+    }
+}
+
+pub fn on_battery() -> bool {
+    unsafe { power_status().on_battery }
+}
+
 unsafe fn power_status() -> Power {
     let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
     if GetSystemPowerStatus(&mut s) == 0 {
@@ -389,14 +436,17 @@ unsafe fn power_status() -> Power {
     Power { on_battery: s.ACLineStatus == 0, saver: s.SystemStatusFlag & 1 != 0, percent: has_battery.then_some(s.BatteryLifePercent) }
 }
 
-/// What the whole computer is drawing from its battery right now, in watts.
-/// None when plugged in or when the battery does not report it.
-unsafe fn battery_draw_watts() -> Option<f32> {
+unsafe fn battery_state() -> Option<SYSTEM_BATTERY_STATE> {
     let mut b: SYSTEM_BATTERY_STATE = std::mem::zeroed();
     let size = std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32;
     if CallNtPowerInformation(SystemBatteryState, null(), 0, &mut b as *mut _ as *mut c_void, size) != 0 {
         return None;
     }
+    Some(b)
+}
+
+/// Whole computer discharge, when reported by the battery.
+fn battery_draw_watts(b: SYSTEM_BATTERY_STATE) -> Option<f32> {
     // The rate is signed milliwatts, negative while discharging.
     let rate = b.Rate as i32;
     if !b.BatteryPresent || !b.Discharging || rate == 0 || rate == i32::MIN {
@@ -430,6 +480,7 @@ struct Meter {
     at: Instant,
     cpu: f64,
     frames: u64,
+    system_times: Option<(u64, u64)>,
 }
 
 // ---------------------------------------------------------------- windows and outputs
@@ -443,6 +494,7 @@ struct Screen {
     /// Since when every frame has failed, if they have.
     failing_since: Option<f64>,
     covered: bool,
+    hidden_until: f64,
     was_down: bool,
 }
 
@@ -538,24 +590,39 @@ unsafe fn create_windows(host: &Host, hinstance: HINSTANCE, primary_only: bool) 
 /// Write `status.json`: what the wallpaper is doing and what it costs. The
 /// settings window's Performance tab reads it.
 #[allow(clippy::too_many_arguments)]
-unsafe fn write_status(cfg_dir: &std::path::Path, engine: &Engine, screens: &[Screen], fps: f32, state: &str, host: &Host, power: &Power, meter: &mut Meter) {
+unsafe fn write_status(
+    cfg_dir: &std::path::Path, engine: &Engine, screens: &[Screen], fps: f32, state: &str, host: &Host,
+    power: &Power, meter: &mut Meter, recorder: &mut Recorder, now: f64, settings_open: bool, finish: Option<&str>,
+) {
     let list: Vec<serde_json::Value> = screens
         .iter()
         .map(|s| {
             let (w, h) = s.output.size();
             let (iw, ih) = s.output.internal();
-            serde_json::json!({ "size": [w, h], "internal": [iw, ih], "scale": s.output.scale(), "dpiScale": s.dpi_scale, "gpuMs": s.output.gpu_ms, "covered": s.covered, "frames": s.output.frames })
+            let surface = s.output.presentation();
+            json!({
+                "surface": [surface.width, surface.height], "format": format!("{:?}", surface.format),
+                "presentMode": format!("{:?}", surface.present_mode), "hardwareTimer": s.output.has_gpu_timer(),
+                "size": [w, h], "internal": [iw, ih], "scale": s.output.scale(),
+                "compositorScales": s.output.compositor_scales(), "dpiScale": s.dpi_scale,
+                "gpuMs": s.output.gpu_ms, "covered": s.covered || s.hidden_until > 0.0, "frames": s.output.frames
+            })
         })
         .collect();
     let elapsed = meter.at.elapsed().as_secs_f64().max(1e-3);
     let cpu = cpu_seconds();
-    let frames = screens.iter().map(|s| s.output.frames).max().unwrap_or(0);
     let cpu_percent = ((cpu - meter.cpu) / elapsed * 100.0).max(0.0);
-    let actual_fps = frames.saturating_sub(meter.frames) as f64 / elapsed;
-    *meter = Meter { at: Instant::now(), cpu, frames };
-    let v = serde_json::json!({
+    let actual_fps = if state == "running" { meter.frames as f64 / elapsed } else { 0.0 };
+    meter.at = Instant::now();
+    meter.cpu = cpu;
+    meter.frames = 0;
+    let battery = battery_state();
+    let mut v = json!({
+        "sampleSeconds": elapsed,
+        "processCpuSeconds": cpu,
+        "settingsOpen": settings_open,
+        "batterySaver": power.saver,
         "version": crate::VERSION,
-        "pid": std::process::id(),
         "state": state,
         "fps": fps,
         "actualFps": actual_fps,
@@ -567,10 +634,20 @@ unsafe fn write_status(cfg_dir: &std::path::Path, engine: &Engine, screens: &[Sc
         "layout": format!("{:?}", host.layout),
         "onBattery": power.on_battery,
         "batteryPercent": power.percent,
-        "drawWatts": battery_draw_watts(),
+        "drawWatts": battery.and_then(battery_draw_watts),
         "pointer": screens.iter().any(|s| s.output.scene.pointer.inside),
         "screens": list,
     });
+    if recorder.status.active {
+        let mut sample = v.clone();
+        sample["counters"] = telemetry::counters(&mut meter.system_times, battery);
+        recorder.sample(now, sample, finish);
+        if !recorder.status.active {
+            info!("profile ended: {} {:?}", recorder.status.file, recorder.status.error);
+        }
+    }
+    v["pid"] = json!(std::process::id());
+    v["profile"] = json!(recorder.status);
     // Written whole and then renamed, so a reader never sees half a file.
     let tmp = cfg_dir.join("status.json.tmp");
     if std::fs::write(&tmp, v.to_string()).is_ok() {
@@ -600,11 +677,11 @@ unsafe fn dwm_vblank(now: f64, qpc_freq: f64) -> Option<(f64, f64)> {
 }
 
 /// Run as the wallpaper (`window` false) or in an ordinary window.
-pub fn run(window: bool) -> Result<(), String> {
-    unsafe { run_inner(window) }
+pub fn run(window: bool, simulate_battery: bool) -> Result<(), String> {
+    unsafe { run_inner(window, window && simulate_battery) }
 }
 
-unsafe fn run_inner(window: bool) -> Result<(), String> {
+unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> {
     if !window {
         let mutex = CreateMutexW(null(), 0, wide(MUTEX_NAME).as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -671,6 +748,20 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
         Some((kind.to_string(), secs.parse::<f64>().ok()?))
     });
 
+    // wgpu uses DXGI_SCALING_STRETCH for the ordinary HWND swapchain.
+    // Vulkan and the optional DirectComposition visual keep native dimensions.
+    let can_stretch = engine.gpu.adapter.get_info().backend == wgpu::Backend::Dx12
+        && std::env::var("METABALLS_SWAPCHAIN").as_deref() != Ok("visual");
+    if simulate_battery {
+        info!("simulating battery power in window mode");
+    }
+    let read_power = || {
+        let mut power = power_status();
+        power.on_battery |= simulate_battery;
+        power
+    };
+    let mut power = read_power();
+    let mut plan = PowerPlan::new(&cfg.state.params, power.on_battery, cfg.app.battery_economy);
     let make_screens = |engine: &Engine, windows: Vec<(HWND, RECT, f32)>, surfaces: Vec<wgpu::Surface<'static>>, cfg: &Config| -> Vec<Screen> {
         windows
             .into_iter()
@@ -678,7 +769,8 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
             .map(|((hwnd, rect, scale), surface)| {
                 let (w, h) = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
                 info!("screen {}x{} at {},{} scale {scale}", w, h, rect.left, rect.top);
-                Screen { hwnd, rect, dpi_scale: scale, output: Output::new(engine, surface, w, h, scale, &cfg.state.params), failing_since: None, covered: false, was_down: false }
+                let output = Output::new(engine, surface, w, h, scale, &cfg.state.params);
+                Screen { hwnd, rect, dpi_scale: scale, output, failing_since: None, covered: false, hidden_until: 0.0, was_down: false }
             })
             .collect()
     };
@@ -697,10 +789,12 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
     let mut last_status = -10.0f64;
     let mut settings_open = false;
     let mut last_recovery = -1e9f64;
-    let mut meter = Meter { at: Instant::now(), cpu: cpu_seconds(), frames: 0 };
-    let mut power = power_status();
-    let mut fps = cfg.state.params.fps;
-    let mut state = "running";
+    let mut meter = Meter { at: Instant::now(), cpu: cpu_seconds(), frames: 0, system_times: None };
+    let mut recorder = Recorder::default();
+    let mut fps = plan.fps(&cfg.state.params, f64::MAX, engine.gpu.software);
+    // Evaluate pause and coverage before submitting even the first frame.
+    let mut state = "starting";
+    let mut cursor_hit = None;
     let mut msg: MSG = std::mem::zeroed();
 
     'main: loop {
@@ -729,6 +823,20 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
             }
         }
 
+        let request = PROFILE_REQUEST.swap(NO_REQUEST, Ordering::Relaxed);
+        let mut finish = None;
+        if request == 0 {
+            finish = Some("stopped");
+        } else if request != NO_REQUEST && !recorder.status.active {
+            let mut meta = telemetry::hardware(&engine, simulate_battery, !timer.is_null(), qpc_freq_raw);
+            meta["displays"] = json!(telemetry::displays(&screens));
+            recorder.start(&cfg_dir, now, request, meta, &cfg);
+            meter.system_times = None;
+            info!("profile requested: {request}s, {} {:?}", recorder.status.file, recorder.status.error);
+        } else if recorder.expired(now) {
+            finish = Some("duration");
+        }
+
         if OPEN_SETTINGS.swap(false, Ordering::Relaxed) {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).arg("settings").spawn();
@@ -754,12 +862,17 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                 surfaces.push(create_surface(&engine.gpu.instance, *hwnd, hinstance)?);
             }
             screens = make_screens(&engine, windows, surfaces, &cfg);
+            if recorder.status.active {
+                recorder.event(now, json!({"displayReattach":telemetry::displays(&screens)}));
+            }
+            state = "starting";
+            last_poll = -10.0;
         }
 
         // Render due frames BEFORE slow polling / disk I/O so EnumWindows or
         // status writes never delay a frame past its VBlank window.
         let mut rendered = false;
-        if state == "running" {
+        if state == "running" && pause_reason(&cfg, &power).is_none() {
             if now >= next_frame {
                 let raw_dt = now - last_frame;
                 last_frame = now;
@@ -769,12 +882,20 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 let own = if window { screens[0].hwnd } else { null_mut() };
-                let on_desktop = over_desktop(pt, own);
+                // Recheck stationary cursors on the next window scan.
                 let down = GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0;
+                let on_desktop = match cursor_hit {
+                    Some((x, y, was_down, hit)) if (pt.x, pt.y, down) == (x, y, was_down) => hit,
+                    _ => {
+                        let hit = over_desktop(pt, own);
+                        cursor_hit = Some((pt.x, pt.y, down, hit));
+                        hit
+                    }
+                };
                 let mut idle = f64::MAX;
                 for s in &mut screens {
                     let r = &s.rect;
-                    let inside = on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                    let inside = !s.covered && on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
                     let pointer = &mut s.output.scene.pointer;
                     if inside {
                         let nx = (pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32 * 2.0 - 1.0;
@@ -791,17 +912,29 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                         pointer.release(now, false);
                     }
                     s.was_down = down && (inside || s.was_down);
-                    idle = idle.min(pointer.idle(now));
+                    if !s.covered {
+                        idle = idle.min(if pointer.down { 0.0 } else { pointer.idle(now) });
+                    }
                 }
 
-                fps = target_fps(&cfg.state.params, idle, power.on_battery, engine.gpu.software);
+                fps = plan.fps(&cfg.state.params, idle, engine.gpu.software);
                 let dt = stabilize_dt(raw_dt, fps);
-                for s in &mut screens {
-                    if s.covered {
+                let mut presented = false;
+                let lateness = now - next_frame;
+                for (index, s) in screens.iter_mut().enumerate() {
+                    if s.covered || now < s.hidden_until {
                         s.failing_since = None;
                         continue;
                     }
-                    match s.output.frame(&mut engine, &cfg.state.params, dt, now, fps) {
+                    let mut timing = FrameTimings::default();
+                    let active = recorder.status.active;
+                    let scale = s.output.scale();
+                    let shown = s.output.frame_timed(&mut engine, &cfg.state.params, dt, now, fps, active.then_some(&mut timing));
+                    if active {
+                        let frame = &s.output.scene.frame;
+                        recorder.output(now, index, s.output.frames, shown, s.output.internal(), (frame.n, frame.back_n), scale, timing);
+                    }
+                    match shown {
                         Shown::Failed => {
                             // Frames that keep failing mean the window or its swapchain
                             // is broken: build them again, at most once a minute.
@@ -812,9 +945,22 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                                 REATTACH.store(true, Ordering::Relaxed);
                             }
                         }
-                        _ => s.failing_since = None,
+                        Shown::Hidden => {
+                            // A minimized/occluded surface or acquire timeout
+                            // shouldn't keep waking a GPU at the render rate.
+                            s.hidden_until = now + 0.25;
+                            s.failing_since = None;
+                        }
+                        Shown::Yes => {
+                            s.hidden_until = 0.0;
+                            s.failing_since = None;
+                            presented = true;
+                        }
                     }
                 }
+                // Count one tick across all screens. A hidden monitor may
+                // have a higher lifetime frame count than a visible one.
+                meter.frames += u64::from(presented);
                 rendered = true;
 
                 // Deadline-based pacing, phase-locked to DWM VBlank when the
@@ -822,7 +968,8 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                 // fps on 59.94/60/120/180/240 Hz) so frames never beat against
                 // scanout.
                 let interval = 1.0 / fps as f64;
-                if let Some((vblank, refresh)) = dwm_vblank(now, qpc_freq) {
+                let timing = dwm_vblank(now, qpc_freq);
+                if let Some((vblank, refresh)) = timing {
                     let k = (interval / refresh).round().max(1.0);
                     let cadence = k * refresh;
                     if (cadence - interval).abs() <= interval * 0.035 {
@@ -838,6 +985,9 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                 } else {
                     next_frame = if now - next_frame > interval { now + interval } else { next_frame + interval };
                 }
+                if recorder.status.active {
+                    recorder.tick(now, interval, lateness, dt, start.elapsed().as_secs_f64() - now, timing.map(|(_, period)| period), presented, idle < 8.0);
+                }
             }
         } else {
             last_frame = now;
@@ -848,8 +998,12 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
         // or immediately when paused/idle).
         if (rendered || state != "running") && now - last_poll >= 0.5 {
             last_poll = now;
+            let poll_start = recorder.status.active.then(Instant::now);
             if let Some(new) = watcher.poll() {
                 let old = std::mem::replace(&mut cfg, new);
+                if recorder.status.active && old != cfg {
+                    recorder.event(now, json!({"configuration": profile::configuration(&cfg)}));
+                }
                 for s in &mut screens {
                     s.output.scene.params_changed(&old.state.params, &cfg.state.params);
                 }
@@ -859,11 +1013,23 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                 if old.app.low_power_gpu != cfg.app.low_power_gpu && !window {
                     // The GPU is chosen at startup.
                     info!("GPU preference changed, starting again");
+                    if recorder.status.active {
+                        write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter, &mut recorder, now, settings_open, Some("gpuChanged"));
+                    }
                     relaunch(None);
                 }
             }
-            power = power_status();
+            let updated = read_power();
+            if recorder.status.active && (updated.on_battery != power.on_battery || updated.saver != power.saver) {
+                recorder.event(now, json!({"onBattery":updated.on_battery, "batterySaver":updated.saver}));
+            }
+            power = updated;
+            plan = PowerPlan::new(&cfg.state.params, power.on_battery, cfg.app.battery_economy);
             settings_open = settings_running();
+            cursor_hit = None;
+            if !window && cfg.app.pause_when_covered && pause_reason(&cfg, &power).is_none() {
+                update_coverage(&mut screens);
+            }
             for s in &mut screens {
                 if window {
                     let mut r: RECT = std::mem::zeroed();
@@ -871,36 +1037,33 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
                     let mut origin = POINT { x: 0, y: 0 };
                     ClientToScreen(s.hwnd, &mut origin);
                     s.rect = RECT { left: origin.x, top: origin.y, right: origin.x + r.right, bottom: origin.y + r.bottom };
-                    s.output.resize(&engine, r.right.max(1) as u32, r.bottom.max(1) as u32, GetDpiForWindow(s.hwnd) as f32 / 96.0);
+                    s.dpi_scale = GetDpiForWindow(s.hwnd) as f32 / 96.0;
+                    s.output.resize(&engine, r.right.max(1) as u32, r.bottom.max(1) as u32, s.dpi_scale);
                     s.covered = IsIconic(s.hwnd) != 0;
                 } else {
-                    s.covered = cfg.app.pause_when_covered && is_covered(&s.rect);
+                    s.covered &= cfg.app.pause_when_covered;
                     if IsWindow(s.hwnd) == 0 {
                         REATTACH.store(true, Ordering::Relaxed);
                     }
                 }
+                let scale = plan.scale(&cfg.state.params, s.output.size(), s.dpi_scale);
+                s.output.set_presentation(can_stretch && plan.economy, scale);
             }
             PAUSED_NOW.store(cfg.app.paused, Ordering::Relaxed);
+            if let Some(poll) = poll_start {
+                recorder.poll(now, poll.elapsed().as_micros() as u64);
+            }
         }
 
-        let new_state = if cfg.app.paused {
-            "paused"
-        } else if LOCKED.load(Ordering::Relaxed) {
-            "locked"
-        } else if DISPLAY_OFF.load(Ordering::Relaxed) || SUSPENDED.load(Ordering::Relaxed) {
-            "display off"
-        } else if cfg.app.pause_on_battery_saver && power.saver {
-            "battery saver"
-        } else if cfg.app.pause_on_battery && power.on_battery {
-            "on battery"
-        } else if screens.iter().all(|s| s.covered) {
-            "covered"
-        } else {
-            "running"
-        };
+        let new_state = pause_reason(&cfg, &power).unwrap_or_else(|| {
+            if screens.iter().all(|s| s.covered || now < s.hidden_until) { "covered" } else { "running" }
+        });
         if new_state != state {
             state = new_state;
             info!("state: {state}");
+            if recorder.status.active {
+                recorder.event(now, json!({"state":state}));
+            }
             last_status = -10.0;
             if state == "running" {
                 let t = start.elapsed().as_secs_f64();
@@ -909,30 +1072,43 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
             }
         }
 
-        // Once a second while the settings window is open to read it, rarely otherwise.
-        if (rendered || state != "running") && now - last_status >= if settings_open { 1.0 } else { 5.0 } {
+        // A recording continues even when settings is closed. Acknowledge
+        // start and stop promptly, including when no monitor is visible.
+        let cadence = if settings_open || recorder.status.active { 1.0 } else { 5.0 };
+        if request != NO_REQUEST || finish.is_some() || ((rendered || state != "running") && now - last_status >= cadence) {
             last_status = now;
-            write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter);
+            write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter, &mut recorder, now, settings_open, finish);
         }
 
         let wait = if state == "running" {
             (next_frame - start.elapsed().as_secs_f64()).clamp(0.0, 0.5)
+        } else if !recorder.status.active && matches!(state, "locked" | "display off") {
+            // Unlock and display wake arrive as window messages. A periodic
+            // fallback still handles missed notifications and status updates.
+            30.0
         } else {
             0.5
         };
 
-        if wait > 0.0005 {
-            if !timer.is_null() {
-                let due = -((wait * 1e7) as i64); // relative, in 100 ns units
-                SetWaitableTimer(timer, &due, 0, None, null(), 0);
-                MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            } else {
-                MsgWaitForMultipleObjectsEx(0, null(), (wait * 1000.0) as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if wait > 0.0 {
+            if state == "running" && !timer.is_null() {
+                let due = -((wait * 1e7) as i64).max(1); // relative, in 100 ns units
+                if SetWaitableTimer(timer, &due, 0, None, null(), 0) != 0 {
+                    MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    continue;
+                }
             }
+            MsgWaitForMultipleObjectsEx(0, null(), (wait * 1000.0).ceil() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
 
+    if !timer.is_null() {
+        CloseHandle(timer);
+    }
     info!("quitting");
+    if recorder.status.active {
+        write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter, &mut recorder, start.elapsed().as_secs_f64(), settings_open, Some("quit"));
+    }
     remove_tray_icon(control);
     for s in screens.drain(..) {
         let hwnd = s.hwnd;
@@ -942,7 +1118,7 @@ unsafe fn run_inner(window: bool) -> Result<(), String> {
     if !window {
         // Ask Explorer to repaint the normal wallpaper where ours was.
         SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, null_mut(), SPIF_UPDATEINIFILE);
-        write_status(&cfg_dir, &engine, &[], 0.0, "stopped", &host, &power, &mut meter);
+        write_status(&cfg_dir, &engine, &[], 0.0, "stopped", &host, &power, &mut meter, &mut recorder, start.elapsed().as_secs_f64(), settings_open, None);
     }
     Ok(())
 }
@@ -1015,6 +1191,34 @@ pub fn error_box(text: &str) {
 }
 
 // ---------------------------------------------------------------- used by the settings window
+
+/// Address the process that supplied status.json, including the test window.
+unsafe fn profile_host(pid: u32) -> HWND {
+    let class = wide(CONTROL_CLASS);
+    let mut hwnd = null_mut();
+    loop {
+        hwnd = FindWindowExW(null_mut(), hwnd, class.as_ptr(), null());
+        if hwnd.is_null() {
+            return null_mut();
+        }
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if owner == pid {
+            return hwnd;
+        }
+    }
+}
+
+pub fn has_profile_host(pid: u32) -> bool {
+    unsafe { !profile_host(pid).is_null() }
+}
+
+pub fn request_profile(pid: u32, seconds: u32) -> bool {
+    unsafe {
+        let hwnd = profile_host(pid);
+        !hwnd.is_null() && PostMessageW(hwnd, WM_PROFILE, seconds as usize, 0) != 0
+    }
+}
 
 /// Is the wallpaper process running?
 pub fn wallpaper_running() -> bool {

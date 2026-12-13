@@ -54,11 +54,33 @@ impl Gpu {
                 Err(second) => return Err(format!("no usable GPU: {first}; software fallback: {second}")),
             },
         };
+        // wgpu may enumerate Vulkan first even when a GPU also has a
+        // working DXGI path. Prefer DXGI stretch on that same GPU model.
+        // Never trade the selected iGPU for a discrete GPU just to get DX12.
+        #[cfg(windows)]
+        if !software && adapter.get_info().backend == wgpu::Backend::Vulkan {
+            let selected = adapter.get_info();
+            for dx in instance.enumerate_adapters(wgpu::Backends::DX12).await {
+                let info = dx.get_info();
+                if (info.vendor, info.device, info.device_type) == (selected.vendor, selected.device, selected.device_type)
+                    && surface.is_none_or(|s| dx.is_surface_supported(s))
+                {
+                    if let Ok((device, queue)) = Self::open_device(&dx, false).await {
+                        return Ok(Gpu { instance, adapter: dx, device, queue, software: false });
+                    }
+                }
+            }
+        }
+        let (device, queue) = Self::open_device(&adapter, software).await?;
+        Ok(Gpu { instance, adapter, device, queue, software })
+    }
+
+    async fn open_device(adapter: &wgpu::Adapter, software: bool) -> Result<(wgpu::Device, wgpu::Queue), String> {
         let mut required_features = wgpu::Features::empty();
         if !software && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
-        let (device, queue) = adapter
+        adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("metaballs"),
                 required_features,
@@ -67,8 +89,7 @@ impl Gpu {
                 ..Default::default()
             })
             .await
-            .map_err(|e| format!("could not open the GPU device: {e}"))?;
-        Ok(Gpu { instance, adapter, device, queue, software })
+            .map_err(|e| format!("could not open the GPU device: {e}"))
     }
 
     /// Short description for logs and the settings window.

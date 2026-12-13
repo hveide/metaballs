@@ -2,7 +2,7 @@
 //! PNG. Used to check the native renderer against the lab, and for tests.
 //!
 //!   metaballs snapshot --out frame.png [--look lamp] [--preset scene=one]...
-//!       [--set blend=0.8]... [--size 1280x800] [--advance 60] [--fresh-scale 1]
+//!       [--set blend=0.8]... [--size 1280x800] [--advance 60] [--dpr 1] [--battery] [--compositor]
 
 use metaballs_core::{Scene, State};
 use metaballs_render::{internal_size, Gpu, Renderer};
@@ -15,6 +15,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut advance = 60.0f32;
     let mut scale_factor = 1.0f32;
     let mut frames = 1u32;
+    let mut compositor = false;
+    let mut battery = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -32,12 +34,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--advance" => advance = value()?.parse().map_err(|_| "bad --advance")?,
             "--dpr" => scale_factor = value()?.parse().map_err(|_| "bad --dpr")?,
+            "--battery" => battery = true,
+            "--compositor" => compositor = true,
             "--bench" => frames = value()?.parse().map_err(|_| "bad --bench")?,
             other => return Err(format!("unknown option {other}")),
         }
     }
 
-    let gpu = pollster::block_on(Gpu::new(Gpu::instance(), None, false))?;
+    let gpu = pollster::block_on(Gpu::new(Gpu::instance(), None, true))?;
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
     let mut view = renderer.create_view();
 
@@ -57,7 +61,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let sim_ms = sim_start.elapsed().as_secs_f64() * 1000.0 / steps.max(1) as f64;
     scene.rebuild(p);
 
-    let internal = internal_size(p, w, h, scale_factor, 1.0);
+    let plan = crate::runner::PowerPlan::new(p, battery, true);
+    let internal = internal_size(p, w, h, scale_factor, plan.scale(p, (w, h), scale_factor));
+    // A DXGI-scaled frame ends here. This measures the app's work and saves
+    // the actual swapchain pixels, without simulating the Windows compositor.
+    let (w, h) = if compositor || plan.economy { internal } else { (w, h) };
     let pixels = renderer.snapshot(&mut view, &scene.frame, p, internal, (w, h));
 
     if frames > 1 {
@@ -73,12 +81,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
             view_formats: &[],
         });
         let tv = texture.create_view(&Default::default());
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        for _ in 0..frames.min(60) {
+            renderer.render(&mut view, &scene.frame, p, internal, &tv, format);
+        }
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        let mut probes = Vec::new();
         let start = Instant::now();
-        for _ in 0..frames {
-            renderer.render(&mut view, &scene.frame, p, internal, &tv, wgpu::TextureFormat::Rgba8Unorm);
+        for i in 0..frames {
+            if let Some(ms) = renderer.poll_gpu_ms(&mut view) {
+                probes.push(ms);
+            }
+            renderer.render_ex(&mut view, &scene.frame, p, internal, &tv, format, i % 16 == 0);
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
         println!("bench: {:.3} ms per frame over {frames} frames", start.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        if let Some(ms) = renderer.poll_gpu_ms(&mut view) {
+            probes.push(ms);
+        }
+        if !probes.is_empty() {
+            probes.sort_by(f32::total_cmp);
+            println!("GPU median: {:.3} ms over {} timestamp samples", probes[probes.len() / 2], probes.len());
+        }
     }
 
     let file = std::fs::File::create(&out).map_err(|e| format!("{out}: {e}"))?;
@@ -98,4 +122,65 @@ pub fn run(args: &[String]) -> Result<(), String> {
         gpu.describe()
     );
     Ok(())
+}
+
+/// A single view must survive switches between renderers, direct output and
+/// app upscaling without stale textures, missing bind groups or timer queries.
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn gpu_switches_looks_and_presentation_modes() {
+    let gpu = pollster::block_on(Gpu::new(Gpu::instance(), None, true)).unwrap();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let mut view = renderer.create_view();
+    let mut state = State::fresh();
+    let mut scene = Scene::new(&state.params);
+    scene.set_size(640.0, 360.0);
+    for look in &metaballs_core::presets().looks {
+        assert!(state.apply_look(&look.id));
+        let p = &state.params;
+        scene.advance(1.0 / 30.0, 0.0, p);
+        let mut means = Vec::new();
+        for size in [(640, 360), (320, 180)] {
+            let rgba = renderer.snapshot(&mut view, &scene.frame, p, (320, 180), size);
+            assert_eq!(view.internal_size(), (320, 180));
+            assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+            let mean = rgba.as_chunks::<4>().0.iter().map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2])).sum::<u64>() as f64
+                / (size.0 * size.1 * 3) as f64;
+            assert!(mean > 1.0 && mean < 254.0, "blank frame for {}", look.id);
+            means.push(mean);
+        }
+        assert!((means[0] - means[1]).abs() < 3.0, "inconsistent exposure for {}: {means:?}", look.id);
+
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("direct BGRA test"),
+            size: wgpu::Extent3d { width: 320, height: 180, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let tv = texture.create_view(&Default::default());
+        // Change query count on the same view. A direct frame has no
+        // upscaling pass, and normal budget probes only time the whole frame.
+        for (detail, size) in [(true, (160, 90)), (true, (320, 180)), (false, (320, 180))] {
+            view.set_detailed_timing(detail);
+            let started = renderer.render_ex(&mut view, &scene.frame, p, size, &tv, format, true);
+            assert_eq!(started, view.has_gpu_timer());
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let result = renderer.poll_gpu_times(&mut view);
+            assert_eq!(result.is_some(), started);
+            if let Some(t) = result {
+                assert_eq!(t.passes_ns.is_some(), detail);
+                if let Some(passes) = t.passes_ns {
+                    assert!(passes.iter().all(|&ns| ns <= t.total_ns));
+                    if size == (320, 180) {
+                        assert_eq!(passes[2], 0);
+                    }
+                }
+            }
+        }
+    }
 }
