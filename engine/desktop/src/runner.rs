@@ -2,6 +2,7 @@
 //! desktop power policy and log file.
 
 use metaballs_core::Params;
+use metaballs_render::output::Upscaling;
 pub use metaballs_render::output::stabilize_dt;
 #[cfg(windows)]
 pub use metaballs_render::output::{Engine, Output, Shown};
@@ -20,12 +21,21 @@ impl PowerPlan {
 
     pub fn fps(self, p: &Params, idle: f64, software: bool) -> f32 {
         let fps = metaballs_render::output::target_fps(p, idle, self.battery, software);
-        if self.economy && idle >= 8.0 { fps.min(15.0) } else { fps }
+        if self.economy && (!p.interaction_enabled() || idle >= 8.0) { fps.min(15.0) } else { fps }
     }
 
-    /// A separate opt-in on AC keeps the cubic filter for existing installs.
-    pub fn use_compositor(self, can_stretch: bool, on_ac: bool) -> bool {
-        can_stretch && (self.economy || (!self.battery && on_ac))
+    /// AC auto mode is for integrated GPUs with an adaptive preset. Explicit
+    /// Windows scaling and the existing battery policy work on any DXGI GPU.
+    pub fn upscaling(self, can_stretch: bool, integrated: bool, adaptive: bool, on_ac: Upscaling) -> Upscaling {
+        if !can_stretch {
+            Upscaling::Cubic
+        } else if self.economy {
+            Upscaling::Compositor
+        } else if self.battery || (on_ac == Upscaling::Adaptive && !(integrated && adaptive)) {
+            Upscaling::Cubic
+        } else {
+            on_ac
+        }
     }
 
     /// Cap the pixel count *before* applying the preset's render scale.
@@ -85,6 +95,19 @@ mod tests {
     use metaballs_render::internal_size;
 
     #[test]
+    fn disabled_input_never_boosts_even_with_a_recent_event() {
+        let mut state = metaballs_core::State::fresh();
+        state.apply_preset("interact", "none");
+        let p = &mut state.params;
+        p.fps = 30.0;
+        p.boost_fps = 60.0;
+        assert_eq!(PowerPlan::new(p, false, true).fps(p, 0.0, false), 30.0);
+        assert_eq!(PowerPlan::new(p, true, true).fps(p, 0.0, false), 15.0);
+        p.light_follow = 1.0;
+        assert_eq!(PowerPlan::new(p, false, true).fps(p, 0.0, false), 60.0);
+    }
+
+    #[test]
     fn battery_is_reversible_and_respects_cadence_options() {
         let mut p = metaballs_core::State::fresh().params;
         let fps = |p: &Params, battery, extra, idle, cpu| PowerPlan::new(p, battery, extra).fps(p, idle, cpu);
@@ -99,15 +122,20 @@ mod tests {
     }
 
     #[test]
-    fn scaling_opt_in_only_affects_supported_ac_outputs() {
+    fn scaling_respects_backend_power_and_manual_overrides() {
+        use Upscaling::*;
         let p = metaballs_core::State::fresh().params;
         let ac = PowerPlan::new(&p, false, true);
-        assert!(!ac.use_compositor(true, false));
-        assert!(ac.use_compositor(true, true));
-        assert!(!ac.use_compositor(false, true));
+        assert_eq!(ac.upscaling(true, true, true, Adaptive), Adaptive);
+        assert_eq!(ac.upscaling(true, false, true, Adaptive), Cubic);
+        assert_eq!(ac.upscaling(true, true, false, Adaptive), Cubic);
+        assert_eq!(ac.upscaling(true, true, true, Cubic), Cubic);
+        assert_eq!(ac.upscaling(true, false, false, Compositor), Compositor);
+        assert_eq!(ac.upscaling(false, true, true, Compositor), Cubic);
+        assert_eq!(ac.upscaling(false, true, true, Adaptive), Cubic);
         assert_eq!(ac.fps(&p, 60.0, false), p.fps);
-        assert!(PowerPlan::new(&p, true, true).use_compositor(true, false));
-        assert!(!PowerPlan::new(&p, true, false).use_compositor(true, true));
+        assert_eq!(PowerPlan::new(&p, true, true).upscaling(true, true, true, Cubic), Compositor);
+        assert_eq!(PowerPlan::new(&p, true, false).upscaling(true, true, true, Compositor), Cubic);
     }
 
     #[test]

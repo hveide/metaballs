@@ -6,7 +6,7 @@ import { DEFAULTS, CATEGORIES, LOOKS, RESET_KEYS, KEY_CATEGORY, preset } from '.
 import { createSim } from './sims/index.js';
 import { Backdrop } from './sims/backdrop.js';
 import { createEngine } from './render/index.js';
-import { Pointer } from './interact.js';
+import { Pointer, interactionEnabled } from './interact.js';
 import { createUI } from './ui.js';
 
 const STORE = 'metaballs-lab/v1';
@@ -137,6 +137,7 @@ function engine(name) {
 }
 
 const pointer = new Pointer(canvas);
+pointer.enabled = interactionEnabled(state.params);
 const B = { ax: 1, ay: 1 }; // world half extents; the short side is always 1
 
 const backdrop = new Backdrop(); // the massive far blobs
@@ -514,6 +515,19 @@ function reconcile(prevSim, engineChosen) {
 function changed(keys, full) {
   F.d = derive(state.params);
   if (!keys || keys.some((k) => RESET_KEYS.includes(k))) simDirty = true;
+  const enabled = interactionEnabled(state.params);
+  if (!enabled && pointer.enabled) {
+    pointer.clear();
+    lastActivity = -1e9;
+    F.camOff.fill(0);
+    lightRaw.splice(0, 3, -0.45, 0.65, 0.62);
+    blobR = 0;
+    if (!simDirty && sim?.off) {
+      sim.off.clear();
+      sim.step(0, state.params, B, pointer);
+    }
+  }
+  pointer.enabled = enabled;
   layoutDirty = true;
   save();
   if (full) ui.render();

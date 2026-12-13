@@ -33,11 +33,15 @@ fn field_mask(p: vec3f, mask: u32) -> f32 {
 }
 
 // Each ball's quadratic kernel restricted to a ray is a parabola.
-// Keep up to three in registers for both searching and root refinement.
+// The general path caches three hits. In four- and five-ball scenes the
+// compiler also retains the oldest pair, so every hit stays in registers.
 struct Chords {
   center: vec3f,
   peak: vec3f,
   inv2: vec3f,
+  older_center: vec2f,
+  older_peak: vec2f,
+  older_inv2: vec2f,
 }
 
 fn ray_field(t: f32, chords: Chords, cached: bool, ro: vec3f, rd: vec3f, mask: u32) -> f32 {
@@ -46,7 +50,13 @@ fn ray_field(t: f32, chords: Chords, cached: bool, ro: vec3f, rd: vec3f, mask: u
   }
   let dt = t - chords.center;
   let g = max(chords.peak - dt * dt * chords.inv2, vec3f(0.0));
-  return dot(g * g, g);
+  var sum = dot(g * g, g);
+  if (FIXED_COUNT > 3u) {
+    let d = t - chords.older_center;
+    let h = max(chords.older_peak - d * d * chords.older_inv2, vec2f(0.0));
+    sum += dot(h * h, h);
+  }
+  return sum;
 }
 
 struct Surf {
@@ -157,6 +167,11 @@ fn scene_color(in: VsOut) -> vec3f {
         let peak = 1.0 - perp2 * extra.z;
         // Append in mask order. Empty slots contribute zero. Rays with
         // more intersections use the original mask traversal below.
+        if (FIXED_COUNT > 3u) {
+          chords.older_center = vec2f(chords.older_center.y, chords.center.x);
+          chords.older_peak = vec2f(chords.older_peak.y, chords.peak.x);
+          chords.older_inv2 = vec2f(chords.older_inv2.y, chords.inv2.x);
+        }
         chords.center = vec3f(chords.center.yz, -bb);
         chords.inv2 = vec3f(chords.inv2.yz, extra.z);
         chords.peak = vec3f(chords.peak.yz, peak);
@@ -224,6 +239,13 @@ fn scene_color(in: VsOut) -> vec3f {
         let g2 = g * g;
         F = dot(g2, g);
         dF = -6.0 * dot(g2 * chords.inv2, along);
+        if (FIXED_COUNT > 3u) {
+          let d = t - chords.older_center;
+          let h = max(chords.older_peak - d * d * chords.older_inv2, vec2f(0.0));
+          let h2 = h * h;
+          F += dot(h2, h);
+          dF -= 6.0 * dot(h2 * chords.older_inv2, d);
+        }
       } else {
         var m = mask;
         while (m != 0u) {

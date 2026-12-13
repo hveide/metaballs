@@ -34,6 +34,10 @@ by itself whenever you sign in.
 
 Changes apply to the wallpaper as you make them.
 
+**Interaction → None** stops pointer effects, camera parallax and the
+interaction frame-rate boost. Your parallax setting stays saved for the next
+interactive preset. The wallpaper's own motion continues.
+
 ### Record a performance log
 
 In **Performance**, choose **30 s**, **2 min** or **5 min** and click **Record
@@ -63,11 +67,18 @@ the usual settings.
 - For the lowest cost while still animating, pick **Saver** in Performance.
   **Wallpaper → Pause on battery** stops drawing completely.
 
-When plugged in, the app keeps its cubic filter by default. **Wallpaper →
-Use Windows upscaling when plugged in** lets the Windows compositor stretch
-the smaller image on compatible Direct3D 12 displays. It saves a full-screen
-pass while keeping the selected frame rate and internal resolution. Edges can
-look slightly different.
+**Wallpaper → Plugged-in upscaling** offers three choices.
+
+- **Auto** starts with the cubic filter. On integrated Direct3D 12 GPUs it
+  hands off to Windows if adaptive resolution reaches its minimum and GPU
+  time stays over budget. **Performance → Upscaling** shows **Windows (auto)**
+  when this happens.
+- **Cubic** keeps the app's smooth filter even when over budget.
+- **Windows** always asks the compositor to stretch the image on compatible
+  displays. This saves a full-screen pass. Edges may look slightly different.
+
+Upgrading keeps an existing Windows upscaling opt-in. Other installations
+start in Auto. The saved frame rate and render scale stay the same.
 
 See the [measurements and laptop test instructions](docs/power.md).
 
@@ -174,12 +185,13 @@ itself, at most three times in a row. `METABALLS_TEST_CRASH=panic:5` (or
   process sleeps and does not raise the system timer rate.
 - Both the wallpaper and settings preview request the low-power GPU by default.
 - Raymarch and Slab use a low-resolution HDR pass for the background, glow and
-  shadows. Raymarch reuses the intersections of up to three blobs along each ray.
-  For small scenes it can also compile a fixed-size loop. Distant droplets and
-  crowded rays keep the general search.
+  shadows. Raymarch caches up to three intersections per ray in the general
+  search. Compact scenes with up to five blobs can use a fixed-size loop
+  and cache all hits. Long rays retain the variable step search.
 - Frame timing follows the compositor when the frame period is close to an
-  integer multiple of the refresh period. Otherwise the app keeps a steady
-  deadline and rechecks the display rate twice a second.
+  integer multiple of the refresh period. On fast displays with at least
+  three refreshes per frame, the app keeps a steady interval and checks
+  the display rate twice a second. Other ratios keep the requested cadence.
 - The GPU budget in the Power tab can lower the internal resolution further.
   A timestamp query measures one frame roughly once a second on supported GPUs.
 - Extra battery savings limit idle frame rate and adaptive pixel count. With a

@@ -86,6 +86,7 @@ struct LiveScreen {
     scale: f32,
     dpi_scale: f32,
     compositor_scales: bool,
+    adaptive_upscaling_active: bool,
     gpu_ms: f32,
     covered: bool,
 }
@@ -235,7 +236,9 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(if self.profile_request.is_some() { 200 } else { 1000 }));
             return;
         }
-        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let p = &self.cfg.state.params;
+        let interactive = p.interaction_enabled();
+        let response = ui.allocate_rect(rect, if interactive { egui::Sense::click_and_drag() } else { egui::Sense::hover() });
         let Some(rs) = frame.wgpu_render_state() else { return };
         let ppp = ui.ctx().pixels_per_point();
         let w = ((rect.width() * ppp).round() as u32).max(16);
@@ -268,26 +271,30 @@ impl App {
 
         // Pointer, in the same -1..1 coordinates the wallpaper uses.
         let pointer = &mut self.scene.pointer;
-        let down = response.is_pointer_button_down_on();
-        match response.hover_pos().or(response.interact_pointer_pos()) {
-            Some(pos) => {
-                let nx = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
-                let ny = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
-                if down && !self.was_down {
-                    pointer.press(nx, ny, now);
-                } else {
-                    pointer.moved(nx, ny, now);
+        let idle = if interactive {
+            let down = response.is_pointer_button_down_on();
+            match response.hover_pos().or(response.interact_pointer_pos()) {
+                Some(pos) => {
+                    let nx = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
+                    let ny = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
+                    if down && !self.was_down {
+                        pointer.press(nx, ny, now);
+                    } else {
+                        pointer.moved(nx, ny, now);
+                    }
                 }
+                None => pointer.leave(),
             }
-            None => pointer.leave(),
-        }
-        if !down && self.was_down {
-            pointer.release(now, false);
-        }
-        self.was_down = down;
-        let idle = if pointer.down { 0.0 } else { pointer.idle(now) };
-
-        let p = &self.cfg.state.params;
+            if !down && self.was_down {
+                pointer.release(now, false);
+            }
+            self.was_down = down;
+            if pointer.down { 0.0 } else { pointer.idle(now) }
+        } else {
+            pointer.clear();
+            self.was_down = false;
+            f64::MAX
+        };
         let plan = PowerPlan::new(p, self.on_battery, self.cfg.app.battery_economy);
         let fps = plan.fps(p, idle, self.software);
         let preview = self.preview.as_ref().expect("created above");
@@ -348,6 +355,9 @@ impl App {
 
     fn category(&mut self, ui: &mut egui::Ui, id: &str) {
         let Some(cat) = presets().category(id) else { return };
+        if id == "interact" {
+            ui.weak("None also turns off pointer parallax and the interaction frame-rate boost.");
+        }
         let current = self.cfg.state.sel.get(id).cloned();
         if !cat.presets.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -576,7 +586,14 @@ impl App {
                 row(ui, "Auto scale", format!("lowered to {:.0}% to stay in budget", screen.scale * 100.0));
             }
             if screen.internal != screen.size && screen.internal[0] != 0 {
-                row(ui, "Upscaling", if screen.compositor_scales { "Windows compositor" } else { "Cubic filter" }.into());
+                let filter = if screen.adaptive_upscaling_active {
+                    "Windows (auto)"
+                } else if screen.compositor_scales {
+                    "Windows compositor"
+                } else {
+                    "Cubic filter"
+                };
+                row(ui, "Upscaling", filter.into());
             }
             row(ui, "GPU time per frame", format!("{:.2} ms", screen.gpu_ms));
             if live.software {
@@ -733,8 +750,20 @@ impl App {
         ui.add_enabled(auto_saver, egui::Checkbox::new(&mut a.battery_economy, "Extra savings on battery"))
             .on_hover_text("With the Power tab's battery cap on, use 15 fps when idle, limit adaptive resolution and let Windows scale the image on Direct3D.");
         if cfg!(windows) {
-            ui.checkbox(&mut a.windows_upscale_on_ac, "Use Windows upscaling when plugged in")
-                .on_hover_text("On Direct3D 12, skip the full-screen upscale pass. Edges may look different. Frame rate and render scale stay the same.");
+            use metaballs_render::output::Upscaling::*;
+            let mut mode = a.ac_upscaling();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Plugged-in upscaling");
+                ui.selectable_value(&mut mode, Adaptive, "Auto")
+                    .on_hover_text("On integrated Direct3D 12 GPUs, switch to Windows if adaptive resolution reaches its minimum and still exceeds the GPU budget.");
+                ui.selectable_value(&mut mode, Cubic, "Cubic").on_hover_text("Always keep the app's smooth cubic filter.");
+                ui.selectable_value(&mut mode, Compositor, "Windows")
+                    .on_hover_text("Skip the full-screen upscale pass on Direct3D 12. Edges may look different.");
+            });
+            if mode != a.ac_upscaling() {
+                a.windows_upscale_on_ac = mode == Compositor;
+                a.adaptive_upscale_on_ac = mode == Adaptive;
+            }
         }
         ui.checkbox(&mut a.primary_only, "Main screen only");
         ui.checkbox(&mut a.low_power_gpu, "Use the low-power GPU").on_hover_text("On laptops with two GPUs, the built-in one uses less battery");

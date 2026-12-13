@@ -161,6 +161,13 @@ pub struct Params {
 }
 
 impl Params {
+    /// Parallax belongs to the camera. It modifies enabled interactions but
+    /// must never wake the pointer on its own. Some presets have no force.
+    pub fn interaction_enabled(&self) -> bool {
+        (self.pointer_mode != PointerMode::None && self.pointer_strength > 0.0)
+            || self.pointer_blob > 0.0 || self.light_follow > 0.0 || self.tilt > 0.0 || self.tap_burst > 0.0
+    }
+
     pub fn to_map(&self) -> Map<String, Value> {
         match serde_json::to_value(self) {
             Ok(Value::Object(m)) => m,

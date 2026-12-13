@@ -103,6 +103,10 @@ export class Offsets {
     this.heat = new Float32Array(n);
   }
 
+  clear() {
+    for (const a of [this.ox, this.oy, this.vx, this.vy, this.heat]) a.fill(0);
+  }
+
   step(i, baseX, baseY, P, dt) {
     const x = baseX + this.ox[i];
     const y = baseY + this.oy[i];

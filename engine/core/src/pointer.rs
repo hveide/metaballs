@@ -79,6 +79,11 @@ impl Default for Pointer {
 }
 
 impl Pointer {
+    /// Cancel held input, queued taps, tilt and the frame-rate boost together.
+    pub fn clear(&mut self) {
+        *self = Self { ax: self.ax, ay: self.ay, ..Self::default() };
+    }
+
     /// The pointer is at (nx, ny), each -1..1 across the view with y up.
     /// `now` is in seconds on any monotonic clock. Returns true if it moved.
     pub fn moved(&mut self, nx: f32, ny: f32, now: f64) -> bool {
@@ -150,6 +155,10 @@ impl Pointer {
 
     /// Once per frame, before the simulation step.
     pub fn update(&mut self, dt: f32, now: f64, p: &Params) {
+        if !p.interaction_enabled() {
+            self.clear();
+            return;
+        }
         let decay = (-5.0 * dt).exp();
         self.vx *= decay;
         self.vy *= decay;

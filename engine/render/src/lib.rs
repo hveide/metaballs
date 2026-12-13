@@ -99,7 +99,7 @@ impl Globals {
     /// between the two outermost support points, including a single
     /// sphere's diameter. Preserve the variable stride for long rays.
     fn fixed_count(&self) -> u32 {
-        if self.count == 0 || self.count > 3 {
+        if self.count == 0 || self.count > 5 {
             return 0;
         }
         let n = self.count as usize;
@@ -947,13 +947,13 @@ mod tests {
         let mut g: Globals = bytemuck::Zeroable::zeroed();
         g.steps = 32;
         assert_eq!(g.fixed_count(), 0);
-        for i in 0..3 {
+        for i in 0..5 {
             g.balls[i] = [i as f32 - 1.0, -0.5, 0.4, 0.6];
             g.heat[i][1] = 1.2;
             g.count += 1;
             assert_eq!(g.fixed_count(), g.count);
         }
-        g.count = 4;
+        g.count = 6;
         assert_eq!(g.fixed_count(), 0);
         g.count = 3;
         g.balls[2][3] = 0.01;

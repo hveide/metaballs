@@ -4,36 +4,24 @@
 // events and sensors, the Windows cursor position), so nothing here is tied to
 // the lab beyond the event listeners.
 
+export function interactionEnabled(p) {
+  return (p.pointerMode !== 'none' && p.pointerStrength > 0) ||
+    p.pointerBlob > 0 || p.lightFollow > 0 || p.tilt > 0 || p.tapBurst > 0;
+}
+
 export class Pointer {
   constructor(el) {
     this.el = el;
     this.ax = 1; // world half extents, set by main.js on layout
     this.ay = 1;
-    this.x = 0; this.y = 0; // world position
-    this.nx = 0; this.ny = 0; // -1..1 across the view
-    this.vx = 0; this.vy = 0; // world units per second, smoothed
-    this.inside = false;
-    this.down = false;
-    this.lastMove = -1e9;
-    this.tap = null; // {x, y} set on a tap, consumed by main.js
-    this.tiltX = 0; // device tilt, -1..1; stays 0 without a sensor
-    this.tiltY = 0;
-    this.hasTilt = false;
     this.onActivity = null;
-
-    // What the simulations read:
-    this.active = false;
-    this.mode = 'none';
-    this.strength = 1;
-    this.radius = 0.6;
-    this.gx = 0; // gravity direction
-    this.gy = -1;
-    this.tiltAmt = 0;
-    this.burst = null;
+    this.enabled = true;
+    this.clear();
 
     let downX = 0, downY = 0, downT = 0;
     el.addEventListener('pointermove', (e) => this.move(e));
     el.addEventListener('pointerdown', (e) => {
+      if (!this.enabled) return;
       this.down = true;
       this.vx = 0;
       this.vy = 0;
@@ -59,7 +47,7 @@ export class Pointer {
     });
 
     window.addEventListener('deviceorientation', (e) => {
-      if (e.beta == null || e.gamma == null) return;
+      if (!this.enabled || e.beta == null || e.gamma == null) return;
       this.hasTilt = true;
       // Neutral pose: phone held upright and leaned back about 45 degrees.
       this.tiltX = Math.max(-1, Math.min(1, e.gamma / 45));
@@ -67,7 +55,31 @@ export class Pointer {
     });
   }
 
+  clear() {
+    this.x = 0; this.y = 0; // world position
+    this.nx = 0; this.ny = 0; // -1..1 across the view
+    this.vx = 0; this.vy = 0; // world units per second, smoothed
+    this.inside = false;
+    this.down = false;
+    this.lastMove = -1e9;
+    this.tap = null; // {x, y} set on a tap, consumed by main.js
+    this.tiltX = 0; // device tilt, -1..1; stays 0 without a sensor
+    this.tiltY = 0;
+    this.hasTilt = false;
+
+    // What the simulations read:
+    this.active = false;
+    this.mode = 'none';
+    this.strength = 1;
+    this.radius = 0.6;
+    this.gx = 0; // gravity direction
+    this.gy = -1;
+    this.tiltAmt = 0;
+    this.burst = null;
+  }
+
   move(e) {
+    if (!this.enabled) return;
     const r = this.el.getBoundingClientRect();
     if (!r.width || !r.height) return;
     const nx = ((e.clientX - r.left) / r.width) * 2 - 1;
@@ -94,6 +106,7 @@ export class Pointer {
 
   // Called once per frame, before the simulation step.
   update(dt, now, p) {
+    if (!this.enabled) return;
     const decay = Math.exp(-5 * dt);
     this.vx *= decay;
     this.vy *= decay;

@@ -611,6 +611,7 @@ unsafe fn write_status(
                 "presentMode": format!("{:?}", surface.present_mode), "hardwareTimer": s.output.has_gpu_timer(),
                 "size": [w, h], "internal": [iw, ih], "scale": s.output.scale(),
                 "compositorScales": s.output.compositor_scales(), "dpiScale": s.dpi_scale,
+                "adaptiveUpscalingActive": s.output.adaptive_upscaling_active(),
                 "gpuMs": s.output.gpu_ms, "covered": s.covered || s.hidden_until > 0.0, "frames": s.output.frames
             })
         })
@@ -766,7 +767,9 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
 
     // wgpu uses DXGI_SCALING_STRETCH for the ordinary HWND swapchain.
     // Vulkan and the optional DirectComposition visual keep native dimensions.
-    let can_stretch = engine.gpu.adapter.get_info().backend == wgpu::Backend::Dx12
+    let adapter = engine.gpu.adapter.get_info();
+    let integrated = adapter.device_type == wgpu::DeviceType::IntegratedGpu;
+    let can_stretch = adapter.backend == wgpu::Backend::Dx12
         && std::env::var("METABALLS_SWAPCHAIN").as_deref() != Ok("visual");
     if simulate_battery {
         info!("simulating battery power in window mode");
@@ -890,46 +893,48 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                 let raw_dt = now - last_frame;
                 last_frame = now;
 
-                // The desktop gets no mouse messages of its own (the icon view
-                // takes them), so ask where the cursor is.
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                let own = if window { screens[0].hwnd } else { null_mut() };
-                // Recheck stationary cursors on the next window scan.
-                let down = GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0;
-                let on_desktop = match cursor_hit {
-                    Some((x, y, was_down, hit)) if (pt.x, pt.y, down) == (x, y, was_down) => hit,
-                    _ => {
-                        let hit = over_desktop(pt, own);
-                        cursor_hit = Some((pt.x, pt.y, down, hit));
-                        hit
-                    }
-                };
                 let mut idle = f64::MAX;
                 let mut input_changed = false;
-                for s in &mut screens {
-                    let r = &s.rect;
-                    let inside = !s.covered && on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
-                    let pointer = &mut s.output.scene.pointer;
-                    if inside {
-                        let nx = (pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32 * 2.0 - 1.0;
-                        let ny = 1.0 - (pt.y - r.top) as f32 / (r.bottom - r.top).max(1) as f32 * 2.0;
-                        if down && !s.was_down {
-                            pointer.press(nx, ny, now);
-                            input_changed = true;
-                        } else {
-                            input_changed |= pointer.moved(nx, ny, now);
+                if cfg.state.params.interaction_enabled() {
+                    // The desktop gets no mouse messages of its own (the icon view
+                    // takes them), so ask where the cursor is.
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    let own = if window { screens[0].hwnd } else { null_mut() };
+                    // Recheck stationary cursors on the next window scan.
+                    let down = GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0;
+                    let on_desktop = match cursor_hit {
+                        Some((x, y, was_down, hit)) if (pt.x, pt.y, down) == (x, y, was_down) => hit,
+                        _ => {
+                            let hit = over_desktop(pt, own);
+                            cursor_hit = Some((pt.x, pt.y, down, hit));
+                            hit
                         }
-                    } else {
-                        pointer.leave();
-                    }
-                    if !down && s.was_down {
-                        pointer.release(now, false);
-                        input_changed = true;
-                    }
-                    s.was_down = down && (inside || s.was_down);
-                    if !s.covered {
-                        idle = idle.min(if pointer.down { 0.0 } else { pointer.idle(now) });
+                    };
+                    for s in &mut screens {
+                        let r = &s.rect;
+                        let inside = !s.covered && on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                        let pointer = &mut s.output.scene.pointer;
+                        if inside {
+                            let nx = (pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32 * 2.0 - 1.0;
+                            let ny = 1.0 - (pt.y - r.top) as f32 / (r.bottom - r.top).max(1) as f32 * 2.0;
+                            if down && !s.was_down {
+                                pointer.press(nx, ny, now);
+                                input_changed = true;
+                            } else {
+                                input_changed |= pointer.moved(nx, ny, now);
+                            }
+                        } else {
+                            pointer.leave();
+                        }
+                        if !down && s.was_down {
+                            pointer.release(now, false);
+                            input_changed = true;
+                        }
+                        s.was_down = down && (inside || s.was_down);
+                        if !s.covered {
+                            idle = idle.min(if pointer.down { 0.0 } else { pointer.idle(now) });
+                        }
                     }
                 }
 
@@ -1004,7 +1009,17 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
             let poll_start = recorder.status.active.then(Instant::now);
             if let Some(new) = watcher.poll() {
                 let old = std::mem::replace(&mut cfg, new);
+                let (a, b) = (old.state.params.resolved(), cfg.state.params.resolved());
+                let workload_changed = a.needs_reset(&b) || a.effective_engine() != b.effective_engine()
+                    || a.steps != b.steps || a.zoom != b.zoom || a.gpu_budget != b.gpu_budget
+                    || a.fps != b.fps || a.res_scale != b.res_scale || a.max_dpr != b.max_dpr;
                 for s in &mut screens {
+                    if workload_changed {
+                        s.output.reset_upscaling();
+                    }
+                    if !cfg.state.params.interaction_enabled() {
+                        s.was_down = false;
+                    }
                     s.output.scene.params_changed(&old.state.params, &cfg.state.params);
                 }
                 if old.app.primary_only != cfg.app.primary_only {
@@ -1056,7 +1071,8 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                     }
                 }
                 let scale = plan.scale(&cfg.state.params, s.output.size(), s.dpi_scale);
-                s.output.set_presentation(plan.use_compositor(can_stretch, cfg.app.windows_upscale_on_ac), scale);
+                let mode = plan.upscaling(can_stretch, integrated, cfg.state.params.adaptive, cfg.app.ac_upscaling());
+                s.output.set_presentation(mode, scale);
             }
             PAUSED_NOW.store(cfg.app.paused, Ordering::Relaxed);
             if let Some(poll) = poll_start {

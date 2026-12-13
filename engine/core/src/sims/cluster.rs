@@ -97,6 +97,11 @@ impl Sim for ClusterSim {
         self.step(0.0, p, b, &idle_pointer());
     }
 
+    fn clear_interaction(&mut self, p: &Params, b: Bounds) {
+        self.off.reset(self.n + 1);
+        self.step(0.0, p, b, &idle_pointer());
+    }
+
     fn step(&mut self, dt: f32, p: &Params, b: Bounds, pointer: &Pointer) {
         self.t += f64::from(dt);
         let t = self.t;

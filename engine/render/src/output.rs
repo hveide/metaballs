@@ -23,7 +23,7 @@ impl Engine {
 /// Frames per second to aim for. `idle` is the time in seconds since the
 /// pointer last touched the wallpaper.
 pub fn target_fps(p: &Params, idle: f64, on_battery: bool, software: bool) -> f32 {
-    let mut fps = if idle < 1.5 { p.fps.max(p.boost_fps) } else { p.fps };
+    let mut fps = if p.interaction_enabled() && idle < 1.5 { p.fps.max(p.boost_fps) } else { p.fps };
     if p.auto_saver && on_battery {
         fps = fps.min(20.0);
     }
@@ -53,6 +53,8 @@ const SOFTWARE_FPS: f32 = 10.0;
 const SOFTWARE_MIN_SCALE: f32 = 0.15;
 const SOFTWARE_BUDGET: f32 = 15.0;
 
+const MIN_SCALE: f32 = 0.5;
+
 /// What became of a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shown {
@@ -76,6 +78,39 @@ pub struct FrameTimings {
     pub gpu: Option<(u64, GpuTimes)>,
 }
 
+/// A host may delegate upscaling only on surfaces that support stretching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upscaling {
+    Cubic,
+    Compositor,
+    Adaptive,
+}
+
+#[derive(Debug)]
+struct Upscaler {
+    mode: Upscaling,
+    floor_probes: u8,
+}
+
+impl Upscaler {
+    fn new(mode: Upscaling) -> Self {
+        Self { mode, floor_probes: 0 }
+    }
+
+    fn compositor(&self) -> bool {
+        self.mode == Upscaling::Compositor || self.floor_probes >= 2
+    }
+
+    /// Count only ordinary GPU budget probes, about one second apart. Latch
+    /// until a policy/scene change. The savings themselves would otherwise
+    /// immediately switch the expensive pass back on.
+    fn observe(&mut self, at_floor: bool, over_budget: bool) {
+        if self.mode == Upscaling::Adaptive && !self.compositor() {
+            self.floor_probes = if at_floor && over_budget { self.floor_probes + 1 } else { 0 };
+        }
+    }
+}
+
 pub struct Output {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -87,7 +122,7 @@ pub struct Output {
     /// The swapchain is kept at the internal render size and the system
     /// compositor stretches it to the window. Always so with a software
     /// rasterizer; a host can also ask for it (see `OutputOptions`).
-    compositor_scales: bool,
+    upscaler: Upscaler,
     scale_factor: f32,
     /// Host limit independent of the adaptive GPU budget.
     scale_limit: f32,
@@ -164,7 +199,7 @@ impl Output {
             scene,
             window: (width.max(1), height.max(1)),
             software: engine.gpu.software,
-            compositor_scales,
+            upscaler: Upscaler::new(if compositor_scales { Upscaling::Compositor } else { Upscaling::Cubic }),
             scale_factor,
             scale_limit: 1.0,
             adapt,
@@ -190,19 +225,35 @@ impl Output {
     }
 
     /// Change presentation at the next visible frame (e.g. AC power changed).
-    pub fn set_presentation(&mut self, compositor_scales: bool, scale_limit: f32) {
-        self.compositor_scales = self.software || compositor_scales;
+    pub fn set_presentation(&mut self, mode: Upscaling, scale_limit: f32) {
+        let mode = if self.software { Upscaling::Compositor } else { mode };
+        if mode != self.upscaler.mode {
+            self.upscaler.mode = mode;
+            self.reset_upscaling();
+        }
         self.scale_limit = if self.software { 1.0 } else { scale_limit };
     }
 
+    pub fn reset_upscaling(&mut self) {
+        self.upscaler.floor_probes = 0;
+        // A pending timestamp still belongs to the previous workload.
+        self.budget_probe = false;
+        self.gpu_ms = 0.0;
+    }
+
     pub fn compositor_scales(&self) -> bool {
-        self.compositor_scales
+        self.upscaler.compositor()
+    }
+
+    pub fn adaptive_upscaling_active(&self) -> bool {
+        self.upscaler.mode == Upscaling::Adaptive && self.compositor_scales()
     }
 
     pub fn resize(&mut self, _engine: &Engine, width: u32, height: u32, scale_factor: f32) {
         let (w, h) = (width.max(1), height.max(1));
-        self.scale_factor = scale_factor;
-        if (w, h) != self.window {
+        if (w, h) != self.window || self.scale_factor != scale_factor {
+            self.reset_upscaling();
+            self.scale_factor = scale_factor;
             self.window = (w, h);
             self.scene.set_size(w as f32, h as f32);
         }
@@ -236,7 +287,7 @@ impl Output {
             elapsed.as_micros() as u64
         });
         let internal = internal_size(p, self.window.0, self.window.1, self.scale_factor, self.adapt * self.scale_limit);
-        let size = if self.compositor_scales { internal } else { self.window };
+        let size = if self.compositor_scales() { internal } else { self.window };
         if size != (self.config.width, self.config.height) {
             (self.config.width, self.config.height) = size;
             self.surface.configure(&engine.gpu.device, &self.config);
@@ -266,6 +317,10 @@ impl Output {
                 let ms = sample.total_ns as f32 * 1e-6;
                 self.gpu_ms = if self.gpu_ms > 0.0 { self.gpu_ms * 0.5 + ms * 0.5 } else { ms };
                 self.last_probe = Instant::now();
+                // Judge the raw sample at the sustained rate. A brief boost
+                // or an expensive earlier resolution cannot trigger a switch.
+                let at_floor = self.adapt <= MIN_SCALE && self.internal().0 < self.window.0 && self.internal().1 < self.window.1;
+                self.upscaler.observe(at_floor, ms * fps.min(p.fps) / 10.0 > p.gpu_budget * 1.1);
                 self.adjust(p, fps);
             }
         }
@@ -302,7 +357,7 @@ impl Output {
             self.adapt = 1.0;
             return;
         }
-        let (floor, budget) = if self.software { (SOFTWARE_MIN_SCALE, p.gpu_budget.max(SOFTWARE_BUDGET)) } else { (0.5, p.gpu_budget) };
+        let (floor, budget) = if self.software { (SOFTWARE_MIN_SCALE, p.gpu_budget.max(SOFTWARE_BUDGET)) } else { (MIN_SCALE, p.gpu_budget) };
         let busy = self.gpu_ms * fps / 10.0;
         if busy > budget * 1.1 && self.adapt > floor {
             // Cost follows the pixel count, which is the scale squared; go most
@@ -318,6 +373,21 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sustained_gpu_pressure_at_the_floor_can_delegate_scaling() {
+        for mode in [Upscaling::Cubic, Upscaling::Compositor, Upscaling::Adaptive] {
+            let mut up = Upscaler::new(mode);
+            for (floor, over) in [(false, true), (true, true), (true, false), (true, true)] {
+                up.observe(floor, over);
+                assert_eq!(up.compositor(), mode == Upscaling::Compositor);
+            }
+            up.observe(true, true);
+            assert_eq!(up.compositor(), mode != Upscaling::Cubic);
+            up.observe(false, false);
+            assert_eq!(up.compositor(), mode != Upscaling::Cubic);
+        }
+    }
 
     #[test]
     fn stabilize_dt_smooths_jitter_and_tracks_lag() {

@@ -389,6 +389,7 @@ fn configuration(cfg: &Config, start_with_windows: bool) -> Value {
     json!({
         "params": cfg.state.params, "presets": cfg.state.sel, "app": cfg.app,
         "startWithWindows": start_with_windows,
+        "interactionEnabled": resolved.interaction_enabled(),
         "effectiveEngine": resolved.effective_engine(),
         "effectiveTuning": {
             "size": resolved.size, "count": resolved.count, "particles": resolved.particles, "speed": resolved.speed
@@ -486,6 +487,7 @@ mod tests {
         r.settings(1.2, &cfg, true);
         r.settings(1.3, &cfg, false); // registry setting only
         cfg.app.windows_upscale_on_ac = true;
+        cfg.state.apply_preset("interact", "none");
         cfg.state.params.zoom = 1.5;
         r.settings(1.4, &cfg, false);
         r.sample(1.5, Value::Null, Some("stopped"));
@@ -494,12 +496,14 @@ mod tests {
         let header = &rows[0]["configuration"];
         assert_eq!(header["startWithWindows"], true);
         assert_eq!(header["effectiveTuning"]["count"], 3.0);
+        assert_eq!(header["interactionEnabled"], true);
         let events = rows[1]["events"].as_array().unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["change"]["configuration"]["app"]["paused"], true);
         assert_eq!(events[1]["change"]["configuration"]["startWithWindows"], false);
         let end = &rows[1]["summary"]["finalConfiguration"];
         assert_eq!(end, &events[2]["change"]["configuration"]);
+        assert_eq!(end["interactionEnabled"], false);
         for (snapshot, expected) in [(header, &initial), (end, &cfg)] {
             let saved = json!({"params":snapshot["params"], "sel":snapshot["presets"], "app":snapshot["app"]});
             assert_eq!(Config::from_json(&saved.to_string()).as_ref(), Some(expected));

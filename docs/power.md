@@ -36,13 +36,19 @@ the Metaballs configuration and an ordered list of column names for each
 numeric array. Raw input positions, screenshots and other window titles
 are excluded.
 
-In 1.2.2, the header's `configuration` includes the full parameter set,
+Since 1.2.2, the header's `configuration` includes the full parameter set,
 preset selections, app switches, **Start with Windows**, the renderer in
 use and tuning values after applying General multipliers. Settings flushes
 pending edits before a recording request. Each applied change adds a new
 configuration in `events[].change.configuration`. A completed file also
 includes `summary.finalConfiguration` on its last line. The Windows startup
 setting is a boolean, so the registered program path stays private.
+
+From 1.2.3, `configuration.interactionEnabled` reports whether any interaction
+effect is enabled. Choose **Interaction → None** and move the cursor across
+the desktop. The `interacting` and `desktopInputChanged` columns should both
+stay zero after the change. The camera should stop tracking the cursor even
+when Scene parallax is nonzero. Select Push again to check that it responds.
 
 - `ticks` measures wall-clock intervals, requested cadence, wake lateness,
   simulated time, time spent in the host, display period and interaction state.
@@ -75,14 +81,21 @@ setting is a boolean, so the registered program path stays private.
 
 ## Compare upscaling on AC
 
-Use the same look, settings and desktop activity for both recordings. Leave
-**Wallpaper → Use Windows upscaling when plugged in** off in the first run,
-then enable it for the second. **Performance → Upscaling** reports the filter
+Use the same look, settings and desktop activity for both recordings. Under
+**Wallpaper → Plugged-in upscaling**, choose **Cubic** for the first run and
+**Windows** for the second. **Performance → Upscaling** reports the filter
 actually used. With Windows scaling, the swapchain uses the internal render
 size and the app's upscale timestamp is zero. Windows still has to composite
 the frame. The option applies to Direct3D 12 window swapchains and does not
-change battery settings. The alternative Vulkan and DirectComposition paths
-keep the app's filter.
+change battery settings. Vulkan and DirectComposition keep the app's filter.
+
+Switch back to **Auto** to let an integrated GPU use Windows scaling as a
+fallback. Each monitor switches independently after two consecutive hardware
+samples more than 10% over budget at the minimum adaptive scale. These
+samples run roughly one second apart even during profiling. The test uses
+the sustained frame rate to avoid switching for a short interaction boost.
+The choice holds until a change to the workload, display or scaling policy.
+Check `telemetry.screens[].adaptiveUpscalingActive` for the automatic switch.
 
 ## Quick check
 

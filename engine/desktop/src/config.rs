@@ -6,6 +6,7 @@
 //! process restarting and needs no socket.
 
 use metaballs_core::State;
+use metaballs_render::output::Upscaling;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -27,13 +28,38 @@ pub struct AppSettings {
     pub battery_economy: bool,
     /// Hand off scaling on AC as well, without changing resolution or cadence.
     pub windows_upscale_on_ac: bool,
+    /// Let adaptive resolution drop the cubic pass on a saturated iGPU.
+    pub adaptive_upscale_on_ac: bool,
     /// Rendering stopped by the user.
     pub paused: bool,
 }
 
+impl AppSettings {
+    // Preserve the explicit Windows switch from earlier configuration files.
+    pub fn ac_upscaling(&self) -> Upscaling {
+        if self.windows_upscale_on_ac {
+            Upscaling::Compositor
+        } else if self.adaptive_upscale_on_ac {
+            Upscaling::Adaptive
+        } else {
+            Upscaling::Cubic
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { pause_when_covered: true, pause_on_battery_saver: true, pause_on_battery: false, primary_only: false, low_power_gpu: true, battery_economy: true, windows_upscale_on_ac: false, paused: false }
+        AppSettings {
+            pause_when_covered: true,
+            pause_on_battery_saver: true,
+            pause_on_battery: false,
+            primary_only: false,
+            low_power_gpu: true,
+            battery_economy: true,
+            windows_upscale_on_ac: false,
+            adaptive_upscale_on_ac: true,
+            paused: false,
+        }
     }
 }
 
@@ -189,6 +215,12 @@ mod tests {
         // Missing sections and unknown keys fall back to defaults instead of failing.
         let partial = Config::from_json(r#"{"params":{"blend":0.9,"notAKey":1},"app":{"paused":true,"future":3}}"#).unwrap();
         assert_eq!(partial.state.params.blend, 0.9);
+        assert_eq!(partial.app.ac_upscaling(), Upscaling::Adaptive);
+        let forced = Config::from_json(r#"{"app":{"windowsUpscaleOnAc":true}}"#).unwrap();
+        assert_eq!(forced.app.ac_upscaling(), Upscaling::Compositor);
+        c.app.windows_upscale_on_ac = false;
+        c.app.adaptive_upscale_on_ac = false;
+        assert_eq!(Config::from_json(&c.to_json()).unwrap().app.ac_upscaling(), Upscaling::Cubic);
         assert!(partial.app.paused && partial.app.pause_when_covered && partial.app.battery_economy);
         assert!(Config::from_json("not json").is_none());
     }

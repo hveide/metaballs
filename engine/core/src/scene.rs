@@ -187,6 +187,8 @@ impl Camera {
     }
 }
 
+const DEFAULT_LIGHT: [f32; 3] = [-0.45, 0.65, 0.62];
+
 pub struct Scene {
     sim: Box<dyn Sim>,
     sim_kind: SimKind,
@@ -215,7 +217,7 @@ impl Scene {
             sim_dirty: true,
             backdrop: Backdrop::default(),
             bounds: Bounds { ax: 1.0, ay: 1.0 },
-            light_raw: [-0.45, 0.65, 0.62],
+            light_raw: DEFAULT_LIGHT,
             blob_r: 0.0,
             blob_x: 0.0,
             blob_y: 0.0,
@@ -261,6 +263,15 @@ impl Scene {
             if self.input.is_some() && self.resolved.needs_reset(&resolved) {
                 self.sim_dirty = true;
             }
+            if !resolved.interaction_enabled() {
+                self.pointer.clear();
+                self.light_raw = DEFAULT_LIGHT;
+                self.frame.cam_off = [0.0; 2];
+                self.blob_r = 0.0;
+                if !self.sim_dirty && self.resolved.interaction_enabled() {
+                    self.sim.clear_interaction(&resolved, self.bounds);
+                }
+            }
             self.frame.derived = Derived::new(&resolved);
             self.resolved = resolved;
             self.input = Some(p.clone());
@@ -283,6 +294,10 @@ impl Scene {
     pub fn params_changed(&mut self, old: &Params, new: &Params) {
         if old.resolved().needs_reset(&new.resolved()) {
             self.sim_dirty = true;
+        }
+        // Also cancel a press while covered, before a later re-enable.
+        if !new.interaction_enabled() {
+            self.sync(new);
         }
     }
 
@@ -342,6 +357,9 @@ impl Scene {
         self.sync(p);
         self.ensure_sim();
         let p = &self.resolved;
+        if !p.interaction_enabled() {
+            self.pointer.clear();
+        }
         if self.sim.out().n == 0 {
             self.sim.step(0.0, p, self.bounds, &self.pointer);
         }
@@ -355,7 +373,7 @@ impl Scene {
         let ptr = &self.pointer;
         // Key light: fixed, or steered by the pointer.
         let follow = p.light_follow > 0.0 && ptr.inside;
-        let target = if follow { [ptr.nx * 0.9, ptr.ny * 0.9 + 0.2, 0.55] } else { [-0.45, 0.65, 0.62] };
+        let target = if follow { [ptr.nx * 0.9, ptr.ny * 0.9 + 0.2, 0.55] } else { DEFAULT_LIGHT };
         let kl = 1.0 - (-3.0 * dt).exp();
         for i in 0..3 {
             self.light_raw[i] += (target[i] - self.light_raw[i]) * kl;
@@ -446,6 +464,79 @@ impl Scene {
 mod tests {
     use super::*;
     use crate::params::State;
+
+    #[test]
+    fn none_cancels_input_without_resetting_motion_or_camera_settings() {
+        for sim in [SimKind::Drift, SimKind::Cluster] {
+            let mut state = State::fresh();
+            assert!(state.apply_look("mercury"));
+            state.params.sim = sim;
+            state.params.zoom = 1.7;
+            state.params.speed_mul = 0.2;
+            assert!(state.apply_preset("interact", "all"));
+            let on = state.params.clone();
+            assert!(state.apply_preset("interact", "none"));
+            let off = &state.params;
+            assert_eq!(on.parallax, off.parallax);
+            assert!(off.parallax > 0.0 && !off.interaction_enabled());
+            let mut scene = Scene::new(&on);
+            let mut control = Scene::new(off);
+            scene.set_size(2560.0, 1600.0);
+            control.set_size(2560.0, 1600.0);
+            for i in 0..60 {
+                let now = i as f64 / 60.0;
+                scene.pointer.moved(i as f32 / 60.0 - 0.4, 0.25, now);
+                scene.advance(1.0 / 60.0, now, &on);
+                control.advance(1.0 / 60.0, now, off);
+            }
+            assert_ne!(scene.frame.cam_off, control.frame.cam_off);
+            assert_ne!(scene.frame.light, control.frame.light);
+            assert!(scene.frame.n > control.frame.n);
+            scene.pointer.press(0.25, 0.1, 1.0);
+            scene.params_changed(&on, off);
+            assert!(!scene.pointer.down);
+            scene.rebuild(off);
+            for i in 0..60 {
+                assert_eq!(scene.frame.n, control.frame.n);
+                let n = scene.frame.n;
+                assert_eq!(scene.frame.pos[..n], control.frame.pos[..n]);
+                assert_eq!(scene.frame.heat[..n], control.frame.heat[..n]);
+                assert_eq!(scene.frame.cam_off, control.frame.cam_off);
+                assert_eq!(scene.frame.back_off, control.frame.back_off);
+                assert_eq!(scene.frame.light, control.frame.light);
+                let now = 1.0 + i as f64 / 60.0;
+                scene.pointer.set_tilt(0.7, 0.1);
+                scene.pointer.press(0.5, 0.35, now);
+                scene.pointer.release(now, false);
+                scene.advance(1.0 / 60.0, now, off);
+                control.advance(1.0 / 60.0, now, off);
+                assert!(!scene.pointer.inside && !scene.pointer.active && !scene.pointer.has_tilt);
+                assert!(scene.pointer.idle(now) > 8.0);
+            }
+            assert_eq!(scene.pointer.ax, 1.6);
+            scene.pointer.update(0.01, 2.0, &on);
+            assert!(scene.pointer.burst.is_none());
+            scene.pointer.moved(0.7, -0.5, 2.0);
+            scene.advance(0.03, 2.0, &on);
+            assert_ne!(scene.frame.cam_off, [0.0; 2]);
+        }
+    }
+
+    #[test]
+    fn interaction_presets_without_a_force_still_work() {
+        let mut state = State::fresh();
+        for preset in ["light", "tilt", "burst"] {
+            assert!(state.apply_preset("interact", preset));
+            let p = &state.params;
+            let mut ptr = Pointer::default();
+            ptr.press(0.7, 0.5, 0.0);
+            ptr.release(0.1, false);
+            ptr.update(0.1, 0.1, p);
+            assert!(ptr.active);
+            assert_eq!(ptr.burst.is_some(), preset == "burst");
+            assert_eq!(ptr.gx != 0.0, preset == "tilt");
+        }
+    }
 
     #[test]
     fn fluid_stays_coherent_after_a_short_first_frame_or_resume() {
