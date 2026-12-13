@@ -451,6 +451,15 @@ impl App {
         let _ = ui;
     }
 
+    fn flush_settings(&mut self) -> std::io::Result<()> {
+        if self.dirty.is_some() {
+            self.cfg.save()?;
+            self.watcher.poll();
+            self.dirty = None;
+        }
+        Ok(())
+    }
+
     fn profile_controls(&mut self, ui: &mut egui::Ui, live: &Live) {
         let rec = &live.profile;
         let mut command = None;
@@ -474,7 +483,17 @@ impl App {
             }
         });
         if let Some(seconds) = command {
-            self.profile_error = None;
+            // Publish any edit still inside the slider debounce window
+            // before asking the other process to open or close the log.
+            if let Err(e) = self.flush_settings() {
+                self.profile_error = Some(format!("Could not save the latest settings. {e}"));
+                if seconds != 0 {
+                    ui.colored_label(ui.visuals().error_fg_color, self.profile_error.as_deref().unwrap());
+                    return;
+                }
+            } else {
+                self.profile_error = None;
+            }
             #[cfg(windows)]
             let sent = crate::win::request_profile(live.pid, seconds);
             #[cfg(not(windows))]
@@ -806,11 +825,10 @@ impl eframe::App for App {
         }
         // Write shortly after the last change, not on every step of a slider drag.
         if self.dirty.is_some_and(|t| t.elapsed() > Duration::from_millis(150)) {
-            if let Err(e) = self.cfg.save() {
+            if let Err(e) = self.flush_settings() {
                 crate::info!("could not save settings: {e}");
+                self.dirty = Some(Instant::now());
             }
-            self.watcher.poll();
-            self.dirty = None;
         }
     }
 }

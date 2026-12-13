@@ -846,25 +846,16 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
         }
 
         let request = PROFILE_REQUEST.swap(NO_REQUEST, Ordering::Relaxed);
-        let mut finish = None;
-        if request == 0 {
-            finish = Some("stopped");
-        } else if request != NO_REQUEST && !recorder.status.active {
-            let mut meta = telemetry::hardware(&engine, simulate_battery, !timer.is_null(), qpc_freq_raw);
-            meta["displays"] = json!(telemetry::displays(&screens));
-            recorder.start(&cfg_dir, now, request, meta, &cfg);
-            meter.system_times = None;
-            info!("profile requested: {request}s, {} {:?}", recorder.status.file, recorder.status.error);
-        } else if recorder.expired(now) {
-            finish = Some("duration");
-        }
+        let starting = request != NO_REQUEST && request != 0 && !recorder.status.active;
+        let finish = if request == 0 { Some("stopped") } else if recorder.expired(now) { Some("duration") } else { None };
 
         if OPEN_SETTINGS.swap(false, Ordering::Relaxed) {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).arg("settings").spawn();
             }
         }
-        if TOGGLE_PAUSE.swap(false, Ordering::Relaxed) {
+        let tray_changed = TOGGLE_PAUSE.swap(false, Ordering::Relaxed);
+        if tray_changed {
             cfg.app.paused = !cfg.app.paused;
             let _ = cfg.save();
         }
@@ -1006,14 +997,13 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
 
         // Slow checks, twice a second (runs in the slack after presenting a frame,
         // or immediately when paused/idle).
-        if (rendered || state != "running") && now - last_poll >= 0.5 {
+        // The settings process flushes pending edits before posting a
+        // profile request. Apply them before writing either snapshot.
+        if starting || finish.is_some() || tray_changed || ((rendered || state != "running") && now - last_poll >= 0.5) {
             last_poll = now;
             let poll_start = recorder.status.active.then(Instant::now);
             if let Some(new) = watcher.poll() {
                 let old = std::mem::replace(&mut cfg, new);
-                if recorder.status.active && old != cfg {
-                    recorder.event(now, json!({"configuration": profile::configuration(&cfg)}));
-                }
                 for s in &mut screens {
                     s.output.scene.params_changed(&old.state.params, &cfg.state.params);
                 }
@@ -1024,10 +1014,14 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                     // The GPU is chosen at startup.
                     info!("GPU preference changed, starting again");
                     if recorder.status.active {
+                        recorder.settings(now, &cfg, autostart_enabled());
                         write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter, &mut recorder, now, settings_open, Some("gpuChanged"));
                     }
                     relaunch(None);
                 }
+            }
+            if recorder.status.active {
+                recorder.settings(now, &cfg, autostart_enabled());
             }
             let updated = read_power();
             if recorder.status.active && (updated.on_battery != power.on_battery || updated.saver != power.saver) {
@@ -1068,6 +1062,14 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
             if let Some(poll) = poll_start {
                 recorder.poll(now, poll.elapsed().as_micros() as u64);
             }
+        }
+
+        if starting {
+            let mut meta = telemetry::hardware(&engine, simulate_battery, !timer.is_null(), qpc_freq_raw);
+            meta["displays"] = json!(telemetry::displays(&screens));
+            recorder.start(&cfg_dir, now, request, meta, &cfg, autostart_enabled());
+            meter.system_times = None;
+            info!("profile requested: {request}s, {} {:?}", recorder.status.file, recorder.status.error);
         }
 
         let new_state = pause_reason(&cfg, &power).unwrap_or_else(|| {
@@ -1124,6 +1126,7 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
     }
     info!("quitting");
     if recorder.status.active {
+        recorder.settings(start.elapsed().as_secs_f64(), &cfg, autostart_enabled());
         write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter, &mut recorder, start.elapsed().as_secs_f64(), settings_open, Some("quit"));
     }
     remove_tray_icon(control);

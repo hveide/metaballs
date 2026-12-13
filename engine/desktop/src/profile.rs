@@ -133,6 +133,8 @@ impl Writer {
 struct Recording {
     writer: Writer,
     start: f64,
+    config: Config,
+    start_with_windows: bool,
     batch: Batch,
     prev_tick: Option<f64>,
     intervals: Vec<u64>,
@@ -166,7 +168,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(&mut self, dir: &Path, now: f64, duration: u32, metadata: Value, cfg: &Config) {
+    pub fn start(&mut self, dir: &Path, now: f64, duration: u32, metadata: Value, cfg: &Config, start_with_windows: bool) {
         if self.session.is_some() || !DURATIONS.contains(&duration) {
             return;
         }
@@ -183,7 +185,7 @@ impl Recorder {
             let header = json!({
                 "kind": "header", "schema": "metaballs.profile.v1", "version": crate::VERSION,
                 "startedUnixMs": stamp, "durationSeconds": duration, "hardware": metadata,
-                "configuration": configuration(cfg),
+                "configuration": configuration(cfg, start_with_windows),
                 "columns": { "ticks": TICKS, "outputs": OUTPUTS, "queries": QUERIES, "polls": ["tUs", "costUs"] },
                 "results": { "1":"presented", "2":"hiddenOrTimeout", "3":"surfaceFailure" },
                 "notes": [
@@ -207,6 +209,8 @@ impl Recorder {
                 self.session = Some(Recording {
                     writer,
                     start: now,
+                    config: cfg.clone(),
+                    start_with_windows,
                     batch: Batch::default(),
                     prev_tick: None,
                     intervals: Vec::new(),
@@ -234,6 +238,18 @@ impl Recorder {
         }
     }
 
+    /// Keep a full snapshot on each applied change. Compare against the
+    /// recorder's own copy, since tray actions edit the host config in place.
+    pub fn settings(&mut self, now: f64, cfg: &Config, start_with_windows: bool) {
+        let Some(s) = &mut self.session else { return };
+        if s.config == *cfg && s.start_with_windows == start_with_windows {
+            return;
+        }
+        s.config = cfg.clone();
+        s.start_with_windows = start_with_windows;
+        self.event(now, json!({"configuration": configuration(cfg, start_with_windows)}));
+    }
+
     pub fn poll(&mut self, now: f64, duration_us: u64) {
         if let Some(s) = &mut self.session {
             s.batch.polls.push([us(now - s.start), duration_us]);
@@ -241,7 +257,18 @@ impl Recorder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn tick(&mut self, now: f64, target: f64, late: f64, dt: f32, work: f64, refresh: Option<f64>, presented: bool, interacting: bool, wake: Wake) {
+    pub fn tick(
+        &mut self,
+        now: f64,
+        target: f64,
+        late: f64,
+        dt: f32,
+        work: f64,
+        refresh: Option<f64>,
+        presented: bool,
+        interacting: bool,
+        wake: Wake,
+    ) {
         let Some(s) = &mut self.session else { return };
         let interval = s.prev_tick.replace(now).map_or(0, |prev| us(now - prev));
         if interval > 0 {
@@ -330,6 +357,7 @@ impl Recorder {
         s.samples += 1;
         let summary = finish.map(|reason| {
             json!({
+                "finalConfiguration": configuration(&s.config, s.start_with_windows),
                 "reason": reason, "samples": s.samples, "presentedTicks": self.status.frames,
                 "lateTicks": self.status.late, "surfaceFailures": s.failed, "hiddenOrTimeout": s.hidden,
                 "intervalUs": stats(&mut s.intervals), "hostWorkUs": stats(&mut s.work_us),
@@ -356,10 +384,15 @@ impl Recorder {
     }
 }
 
-pub fn configuration(cfg: &Config) -> Value {
+fn configuration(cfg: &Config, start_with_windows: bool) -> Value {
+    let resolved = cfg.state.params.resolved();
     json!({
         "params": cfg.state.params, "presets": cfg.state.sel, "app": cfg.app,
-        "effectiveEngine": cfg.state.params.effective_engine()
+        "startWithWindows": start_with_windows,
+        "effectiveEngine": resolved.effective_engine(),
+        "effectiveTuning": {
+            "size": resolved.size, "count": resolved.count, "particles": resolved.particles, "speed": resolved.speed
+        }
     })
 }
 
@@ -382,13 +415,17 @@ mod tests {
     fn capture_keeps_raw_samples_and_excludes_pauses_from_percentiles() {
         let dir = scratch("capture");
         let mut r = Recorder::default();
-        r.start(&dir, 5.0, 30, json!({"gpu":"test"}), &Config::default());
+        r.start(&dir, 5.0, 30, json!({"gpu":"test"}), &Config::default(), false);
         assert!(r.status.active);
         assert!(!r.expired(34.99));
         assert!(r.expired(35.0));
         let path = dir.join(DIRECTORY).join(&r.status.file);
         assert!(path.is_file());
-        let wake = Wake { input_changed: true, waited: true, pump_us: 72 };
+        let wake = Wake {
+            input_changed: true,
+            waited: true,
+            pump_us: 72,
+        };
         r.tick(5.1, 0.05, 0.0, 0.05, 0.002, Some(1.0 / 60.0), true, true, wake);
         r.tick(5.15, 0.05, 0.03, 0.05, 0.001, None, true, true, Wake::default());
         let sample = FrameTimings {
@@ -434,12 +471,54 @@ mod tests {
     }
 
     #[test]
+    fn logs_all_settings_at_start_on_applied_changes_and_at_stop() {
+        let dir = scratch("settings");
+        let mut cfg = Config::default();
+        cfg.state.apply_look("mercury");
+        cfg.state.apply_preset("power", "smooth");
+        cfg.state.params.count_mul = 0.6;
+        cfg.state.params.size_mul = 1.6;
+        let mut r = Recorder::default();
+        r.start(&dir, 1.0, 30, Value::Null, &cfg, true);
+        let initial = cfg.clone();
+        r.settings(1.1, &cfg, true); // unchanged, no duplicate
+        cfg.app.paused = true;
+        r.settings(1.2, &cfg, true);
+        r.settings(1.3, &cfg, false); // registry setting only
+        cfg.app.windows_upscale_on_ac = true;
+        cfg.state.params.zoom = 1.5;
+        r.settings(1.4, &cfg, false);
+        r.sample(1.5, Value::Null, Some("stopped"));
+        let text = std::fs::read_to_string(dir.join(DIRECTORY).join(&r.status.file)).unwrap();
+        let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let header = &rows[0]["configuration"];
+        assert_eq!(header["startWithWindows"], true);
+        assert_eq!(header["effectiveTuning"]["count"], 3.0);
+        let events = rows[1]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["change"]["configuration"]["app"]["paused"], true);
+        assert_eq!(events[1]["change"]["configuration"]["startWithWindows"], false);
+        let end = &rows[1]["summary"]["finalConfiguration"];
+        assert_eq!(end, &events[2]["change"]["configuration"]);
+        for (snapshot, expected) in [(header, &initial), (end, &cfg)] {
+            let saved = json!({"params":snapshot["params"], "sel":snapshot["presets"], "app":snapshot["app"]});
+            assert_eq!(Config::from_json(&saved.to_string()).as_ref(), Some(expected));
+            // Include even the options that equal their defaults.
+            let params: metaballs_core::Params = serde_json::from_value(snapshot["params"].clone()).unwrap();
+            assert_eq!(params, expected.state.params);
+            assert_eq!(snapshot["app"], json!(expected.app));
+            assert_eq!(snapshot["presets"], json!(expected.state.sel));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn start_errors_do_not_report_success_or_overwrite_existing_files() {
         let dir = scratch("failure");
         let blocked = dir.join(DIRECTORY);
         std::fs::write(&blocked, b"existing").unwrap();
         let mut r = Recorder::default();
-        r.start(&dir, 0.0, 300, Value::Null, &Config::default());
+        r.start(&dir, 0.0, 300, Value::Null, &Config::default(), false);
         assert!(r.status.error.is_some());
         assert!(!r.status.active);
         assert!(r.status.file.is_empty());
@@ -451,9 +530,9 @@ mod tests {
     fn stopping_while_covered_preserves_the_log_and_clears_the_session() {
         let dir = scratch("manual");
         let mut r = Recorder::default();
-        r.start(&dir, 1.0, 120, Value::Null, &Config::default());
+        r.start(&dir, 1.0, 120, Value::Null, &Config::default(), false);
         let name = r.status.file.clone();
-        r.start(&dir, 2.0, 300, Value::Null, &Config::default());
+        r.start(&dir, 2.0, 300, Value::Null, &Config::default(), false);
         assert_eq!(r.status.duration, 120);
         r.sample(3.0, json!({"state":"covered"}), Some("stopped"));
         assert_eq!(r.status.file, name);

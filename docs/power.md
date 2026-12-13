@@ -36,6 +36,14 @@ the Metaballs configuration and an ordered list of column names for each
 numeric array. Raw input positions, screenshots and other window titles
 are excluded.
 
+In 1.2.2, the header's `configuration` includes the full parameter set,
+preset selections, app switches, **Start with Windows**, the renderer in
+use and tuning values after applying General multipliers. Settings flushes
+pending edits before a recording request. Each applied change adds a new
+configuration in `events[].change.configuration`. A completed file also
+includes `summary.finalConfiguration` on its last line. The Windows startup
+setting is a boolean, so the registered program path stays private.
+
 - `ticks` measures wall-clock intervals, requested cadence, wake lateness,
   simulated time, time spent in the host, display period and interaction state.
   In 1.2.2 and later, `desktopInputChanged` distinguishes a new pointer update
