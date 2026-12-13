@@ -241,6 +241,7 @@ impl FluidSim {
         // 2. Push overlapping particles apart, then keep everything in the box.
         let wx = b.ax + 0.05;
         let wy = b.ay + 0.05;
+        let stiffness = 0.35 * (dt * 120.0).min(1.0);
         for _ in 0..2 {
             for &[i, j] in pair {
                 let (i, j) = (i as usize, j as usize);
@@ -250,7 +251,7 @@ impl FluidSim {
                     continue;
                 }
                 let d = d2.sqrt() + 1e-6;
-                let c = ((d0 - d) * 0.35) / d;
+                let c = ((d0 - d) * stiffness) / d;
                 x[i] += dx * c;
                 y[i] += dy * c;
                 z[i] += dz * c;
@@ -265,12 +266,15 @@ impl FluidSim {
             }
         }
 
-        // 3. Velocity from actual displacement.
-        let idt = 1.0 / dt;
+        // 3. Only the pressure/wall correction needs a speed limit. A
+        // sub-millisecond first tick after resume must not turn a small
+        // overlap into a velocity large enough to cross the entire screen.
+        let from_motion = if dt < 1.0 / 120.0 { 1.0 - dt * 120.0 } else { 0.0 };
+        let idt = 1.0 / dt.max(1.0 / 120.0);
         for i in 0..n {
-            vx[i] = (x[i] - ox[i]) * idt;
-            vy[i] = (y[i] - oy[i]) * idt;
-            vz[i] = (z[i] - oz[i]) * idt;
+            vx[i] = (x[i] - ox[i]) * idt + vx[i] * from_motion;
+            vy[i] = (y[i] - oy[i]) * idt + vy[i] * from_motion;
+            vz[i] = (z[i] - oz[i]) * idt + vz[i] * from_motion;
         }
 
         // 4. Viscosity and heat conduction: blend toward the neighborhood mean.
@@ -400,6 +404,19 @@ impl Sim for FluidSim {
         zeroed(&mut self.pair, n * PAIRS_PER_PARTICLE);
         self.pairs = 0;
         self.t = 0.0;
+        self.write();
+    }
+
+    fn settle(&mut self, p: &Params, b: Bounds) {
+        // Relax the initial random packing offline. Its impulses should
+        // never launch the particles when the wallpaper first appears.
+        let idle = Pointer::default();
+        for _ in 0..16 {
+            self.substep(1.0 / 30.0, p, b, &idle);
+        }
+        self.vx.fill(0.0);
+        self.vy.fill(0.0);
+        self.vz.fill(0.0);
         self.write();
     }
 

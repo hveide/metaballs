@@ -6,7 +6,7 @@
 //  - radius-proportional blending: big and small blobs form organic, volume-
 //    conserving liquid necks at every merge setting
 //  - per-ray active ball bitmask: the march loop only visits the 1-4 balls
-//    whose support spheres the ray intersects, with zero exp/log/sqrt per ball
+//    whose support spheres the ray intersects
 //  - coarse sampling in empty space, finer near the surface. dF/dt
 //    identifies narrow tangent peaks between samples for silhouette AA.
 //  - bracket refinement runs once after the search, so adjacent pixels
@@ -33,6 +33,7 @@ struct Surf {
   glen: f32,
   heat: f32,
   crease: f32,
+  radius: f32,
 }
 
 fn eval_surface(p: vec3f, mask: u32, thresh: f32, f_lone: f32) -> Surf {
@@ -77,7 +78,22 @@ fn eval_surface(p: vec3f, mask: u32, thresh: f32, f_lone: f32) -> Surf {
     let occ = clamp((f_ao - f_lone) / max(thresh, 1e-4), 0.0, 1.0);
     crease = 1.0 - 0.58 * occ;
   }
-  return Surf(n, glen, heat, crease);
+  return Surf(n, glen, heat, crease, rs * inv_fs);
+}
+
+// At a tangent the normal turns as the square root of the distance
+// inside the silhouette. Point-sampling it makes the brightest part of
+// the rim narrower than a pixel. Shade the covered part of the pixel
+// slightly inside the surface, matching the limit from either side.
+fn shade_pixel(p: vec3f, s: Surf, v: vec3f, pixel: f32) -> vec3f {
+  let nv = dot(s.n, v);
+  let footprint = min(pixel / max(s.radius, 1e-5), 0.06);
+  let correction = max(0.7 * footprint - 0.2 * nv * nv, 0.0);
+  var n = s.n;
+  if (correction > 0.0) {
+    n = normalize(n + v * (sqrt(nv * nv + correction) - nv));
+  }
+  return shade(p, n, v, s.heat, s.crease);
 }
 
 fn scene_color(in: VsOut) -> vec3f {
@@ -133,7 +149,7 @@ fn scene_color(in: VsOut) -> vec3f {
     return background(in.ndc);
   }
 
-  let max_step = max(min_r * 0.65, px0 * 2.0);
+  let max_step = min_r * 0.65;
   var t = max(tN, 0.0);
   var t_prev = t;
   var f_prev = 0.0;
@@ -167,18 +183,29 @@ fn scene_color(in: VsOut) -> vec3f {
   } else {
     var hit_f = 0.0;
     let max_steps = max(G.steps * 2u, 48u);
+    // When the pointer blob shrinks, its radius can be hundreds of
+    // times smaller than another support along this ray. Use the small
+    // stride only in its neighborhood, or we can exhaust the search
+    // before ever reaching the blob.
+    let long_ray = tF - t > max_step * f32(max_steps) * 0.5;
     for (var step = 0u; step < max_steps; step++) {
       let p = ro + rd * t;
       // Evaluate the field and its derivative along the ray together.
       var F = 0.0;
       var dF = 0.0;
+      var stride = select(max_step, 1e9, long_ray);
       var m = mask;
       while (m != 0u) {
         let i = countTrailingZeros(m);
         m &= m - 1u;
         let d = p - G.balls[i].xyz;
         let extra = G.heat[i];
-        let g = max(1.0 - dot(d, d) * extra.z, 0.0);
+        let d2 = dot(d, d);
+        if (long_ray) {
+          // A support cannot contribute before we reach its boundary.
+          stride = min(stride, max(0.65 * G.balls[i].w, sqrt(d2) - extra.y));
+        }
+        let g = max(1.0 - d2 * extra.z, 0.0);
         let g2 = g * g;
         F += g2 * g;
         dF -= 6.0 * g2 * extra.z * dot(d, rd);
@@ -207,7 +234,7 @@ fn scene_color(in: VsOut) -> vec3f {
       // Bound the stride by the smallest active blob. Tighten it smoothly
       // on approach and leave a receding surface at full stride. The peak
       // test above handles glancing intersections shorter than one stride.
-      let dt = max_step * select(1.0, 1.0 - 0.82 * F / thresh, dF > 0.0);
+      let dt = stride * select(1.0, 1.0 - 0.82 * F / thresh, dF > 0.0);
       t_prev = t;
       f_prev = F;
       df_prev = dF;
@@ -245,7 +272,7 @@ fn scene_color(in: VsOut) -> vec3f {
   if (hit) {
     let p = ro + rd * t;
     let s = eval_surface(p, mask, thresh, f_lone);
-    col = shade(p, s.n, -rd, s.heat, s.crease);
+    col = shade_pixel(p, s, -rd, px0 * (t / cam_d));
   } else {
     col = background(in.ndc);
   }
@@ -260,7 +287,7 @@ fn scene_color(in: VsOut) -> vec3f {
       let miss_dist = (thresh - graze_f) / max(gs.glen, 1e-5);
       let alpha = smoothstep(px_g * 1.35, 0.0, miss_dist);
       if (alpha > 0.002) {
-        col = mix(col, shade(gp, gs.n, -rd, gs.heat, gs.crease), alpha);
+        col = mix(col, shade_pixel(gp, gs, -rd, px_g), alpha);
       }
     }
   }

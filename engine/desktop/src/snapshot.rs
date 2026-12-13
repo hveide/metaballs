@@ -184,3 +184,35 @@ fn gpu_switches_looks_and_presentation_modes() {
         }
     }
 }
+
+/// A large sphere whose outer field just grazes the ray used to make the
+/// search run out of steps before it reached a shrinking pointer droplet.
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn gpu_tiny_droplet_survives_a_distant_support() {
+    let gpu = pollster::block_on(Gpu::new(Gpu::instance(), None, true)).unwrap();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let mut view = renderer.create_view();
+    let mut p = State::fresh().params;
+    p.halo = 0.0;
+    p.ao = 0.0;
+    p.back_count = 0.0;
+    let mut scene = Scene::new(&p);
+    scene.rebuild(&p);
+    let f = &mut scene.frame;
+    f.pos[0] = [0.0, 0.0, 0.12, 0.018];
+    f.heat[0] = 0.9;
+    f.pos[1] = [0.55, 0.0, 1.0, 0.31];
+    f.n = 1;
+    let size = (512, 512);
+    let alone = renderer.snapshot(&mut view, f, &p, size, size);
+    f.n = 2;
+    let near_another = renderer.snapshot(&mut view, f, &p, size, size);
+    for y in 253..259 {
+        for x in 253..259 {
+            let red = (y * 512 + x) * 4;
+            assert!(alone[red] > 120);
+            assert!(alone[red].abs_diff(near_another[red]) < 8, "missing droplet at {x},{y}");
+        }
+    }
+}

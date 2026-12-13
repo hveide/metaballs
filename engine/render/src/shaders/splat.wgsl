@@ -12,7 +12,7 @@
 //
 // e0 = field tex width, field tex height, field texel in world units, density at silhouette
 // e1 = depth sharpness kz, depth amount, view_scale (zoom), mip level used as wide blur
-// e2 = bulge (how much thick regions dome up), sprite radius / ball radius, unused, unused
+// e2 = bulge (how much thick regions dome up), sprite radius / ball radius, depth exponent offset, unused
 
 struct SplatOut {
   @builtin(position) pos: vec4f,
@@ -25,7 +25,7 @@ fn vs_splat(@builtin(vertex_index) vi: u32, @location(0) ball: vec4f, @location(
   let c = vec2f(f32(vi & 1u), f32((vi >> 1u) & 1u)) * 2.0 - 1.0;
   var o: SplatOut;
   o.q = c;
-  o.data = vec3f(heat, exp(G.e1.x * ball.z), ball.w);
+  o.data = vec3f(heat, exp(G.e1.x * ball.z - G.e2.z), ball.w);
   let p = ball.xy + c * ball.w * G.e2.y;
   o.pos = vec4f(p / G.ext, 0.0, 1.0);
   return o;
@@ -165,7 +165,7 @@ fn scene_color(in: VsOut) -> vec3f {
 
   let gB = vec2f(fs.dx.b, fs.dy.b);
   let gz = (gB / max(f.b, 1e-6) - gR / max(R, 1e-6)) * (z_amt / kz);
-  let zs = log(max(f.b, 1e-6) / max(f.r, 1e-6)) * (z_amt / kz);
+  let zs = (log(max(f.b, 1e-6) / max(f.r, 1e-6)) + G.e2.z) * (z_amt / kz);
 
   let lift = 1.0 + bulge * Wn;
   let gH = gz + rAvg * (gE * lift + E * bulge * gWn);

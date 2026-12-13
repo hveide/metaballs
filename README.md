@@ -178,6 +178,10 @@ itself, at most three times in a row. `METABALLS_TEST_CRASH=panic:5` (or
 
 #### Testing
 
+`engine/tools/capture.sh` records deterministic preset videos directly from
+the renderer. See the [motion review](docs/motion.md) for before-and-after
+measurements, test cases and commands for capturing your own clips.
+
 `engine/tools/headless.sh` runs a command inside a headless KWin, so windows
 can be tested without appearing on the desktop. `engine/tools/wine-window.sh`
 uses it to run the Windows build's window mode under Wine and print its log and

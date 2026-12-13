@@ -300,6 +300,7 @@ impl Scene {
         }
         if self.sim_dirty {
             self.sim.reset(p, self.bounds);
+            self.sim.settle(p, self.bounds);
             self.sim_dirty = false;
         }
     }
@@ -445,6 +446,28 @@ impl Scene {
 mod tests {
     use super::*;
     use crate::params::State;
+
+    #[test]
+    fn fluid_stays_coherent_after_a_short_first_frame_or_resume() {
+        for look in ["deep", "molten"] {
+            let mut state = State::fresh();
+            assert!(state.apply_look(look));
+            let p = &state.params;
+            let mut scene = Scene::new(p);
+            scene.set_size(800.0, 450.0);
+            let mut clock = 0.0;
+            for step in 0..48 {
+                let dt = if step == 0 || step == 26 { 0.0001 } else { 1.0 / 15.0 };
+                let last = scene.frame.pos[..scene.frame.n].to_vec();
+                scene.advance(dt, clock, p);
+                clock += f64::from(dt);
+                for (prev, curr) in last.iter().zip(&scene.frame.pos) {
+                    let distance = (prev[0] - curr[0]).hypot(prev[1] - curr[1]);
+                    assert!(distance < curr[3], "{look} particle jumped {distance} at step {step}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn camera_unproject_inverts_apply_on_the_plane() {

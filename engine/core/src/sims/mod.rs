@@ -41,6 +41,8 @@ impl SimOut {
 pub trait Sim: Send {
     /// Rebuild from scratch for these parameters and bounds.
     fn reset(&mut self, p: &Params, b: Bounds);
+    /// Resolve any initial overlaps before displaying a freshly reset scene.
+    fn settle(&mut self, _p: &Params, _b: Bounds) {}
     /// Advance by `dt` seconds (already scaled by the speed setting) and update `out()`.
     fn step(&mut self, dt: f32, p: &Params, b: Bounds, pointer: &Pointer);
     fn out(&self) -> &SimOut;

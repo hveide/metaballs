@@ -34,6 +34,24 @@ const TIMER_PENDING: u8 = 1;
 const TIMER_READY: u8 = 2;
 const TIMER_FAILED: u8 = 3;
 
+/// Keep the depth-weighted density finite even when every sprite overlaps
+/// in an RGBA16F texel. Subtracting a common exponent cancels in the
+/// gradient; soften the depth maximum only when the whole range won't fit.
+fn splat_depth(balls: &[[f32; 4]], zoom: f32) -> (f32, f32) {
+    let (near, far) = balls.iter().fold((f32::NEG_INFINITY, f32::INFINITY), |(hi, lo), b| (hi.max(b[2]), lo.min(b[2])));
+    let default_k = SPLAT_KZ / zoom;
+    if balls.is_empty() || (near * default_k <= 3.0 && far * default_k >= -6.5) {
+        return (default_k, 0.0);
+    }
+    // Leave room for additive blending and filter rounding. At the far
+    // end, density at the silhouette should still be normal in half float.
+    let upper = (32768.0 / balls.len() as f32).ln();
+    let lower = -6.5;
+    let k = default_k.min((upper - lower) / (near - far).max(1e-5));
+    let offset = (near * k - upper).max(0.0).min(far * k - lower);
+    (k, offset)
+}
+
 /// Mirrors `Globals` in shaders/common.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -737,8 +755,9 @@ impl Renderer {
                 let lod = (0.22 * zoom / tex_world).log2().clamp(0.0, top as f32);
                 field_levels = lod.ceil() as usize;
                 g.e0 = [tw as f32, th as f32, tex_world, s_thresh];
-                g.e1 = [SPLAT_KZ / zoom, SPLAT_Z_AMOUNT, zoom, lod];
-                g.e2 = [SPLAT_BULGE, s, 0.0, 0.0];
+                let (kz, offset) = splat_depth(&frame.pos[..frame.n.min(MAX_PARTICLES)], zoom);
+                g.e1 = [kz, SPLAT_Z_AMOUNT, zoom, lod];
+                g.e2 = [SPLAT_BULGE, s, offset, 0.0];
             }
         }
         if engine != EngineKind::Splat {
@@ -931,6 +950,21 @@ mod tests {
         let x = bin(x / g.ext[0]);
         let y = bin(y / g.ext[1]);
         g.strips[x / 4][x % 4] & g.strips[16 + y / 4][y % 4]
+    }
+
+    #[test]
+    fn splat_depth_fits_half_float_even_with_a_steep_camera() {
+        let mut balls = vec![[0.0, 0.0, 0.1, 0.05]; MAX_PARTICLES];
+        assert_eq!(splat_depth(&balls, 1.0), (SPLAT_KZ, 0.0));
+        balls[0][2] = -1.6;
+        balls[1][2] = 1.85;
+        let (k, offset) = splat_depth(&balls, 0.5);
+        assert!(k > 0.0);
+        for b in &balls {
+            let weight = (b[2] * k - offset).exp();
+            assert!(weight * (MAX_PARTICLES as f32) < 65504.0);
+            assert!(weight * 0.067 > 0.000061);
+        }
     }
 
     #[test]
