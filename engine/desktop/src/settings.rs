@@ -556,8 +556,8 @@ impl App {
             if screen.scale < 0.995 && screen.internal[0] != 0 {
                 row(ui, "Auto scale", format!("lowered to {:.0}% to stay in budget", screen.scale * 100.0));
             }
-            if screen.compositor_scales && screen.internal != screen.size {
-                row(ui, "Upscaling", "Windows compositor".into());
+            if screen.internal != screen.size && screen.internal[0] != 0 {
+                row(ui, "Upscaling", if screen.compositor_scales { "Windows compositor" } else { "Cubic filter" }.into());
             }
             row(ui, "GPU time per frame", format!("{:.2} ms", screen.gpu_ms));
             if live.software {
@@ -713,6 +713,10 @@ impl App {
         ui.checkbox(&mut a.pause_on_battery_saver, "Pause in battery saver");
         ui.add_enabled(auto_saver, egui::Checkbox::new(&mut a.battery_economy, "Extra savings on battery"))
             .on_hover_text("With the Power tab's battery cap on, use 15 fps when idle, limit adaptive resolution and let Windows scale the image on Direct3D.");
+        if cfg!(windows) {
+            ui.checkbox(&mut a.windows_upscale_on_ac, "Use Windows upscaling when plugged in")
+                .on_hover_text("On Direct3D 12, skip the full-screen upscale pass. Edges may look different. Frame rate and render scale stay the same.");
+        }
         ui.checkbox(&mut a.primary_only, "Main screen only");
         ui.checkbox(&mut a.low_power_gpu, "Use the low-power GPU").on_hover_text("On laptops with two GPUs, the built-in one uses less battery");
         ui.separator();
@@ -772,6 +776,11 @@ fn diagnostics() -> String {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Minimized windows need no preview or status polling. Finish
+        // debounced writes first, including changes just before minimizing.
+        if self.dirty.is_none() && ui.input(|i| i.viewport().minimized == Some(true)) {
+            return;
+        }
         let now = self.start.elapsed().as_secs_f64();
         self.refresh_status(now);
         let before = self.cfg.clone();

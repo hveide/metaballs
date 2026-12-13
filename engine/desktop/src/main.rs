@@ -17,6 +17,8 @@
 mod config;
 #[cfg(any(windows, test))]
 mod coverage;
+#[cfg(any(windows, test))]
+mod pacing;
 #[cfg(windows)]
 mod install;
 #[cfg_attr(not(windows), allow(dead_code))]

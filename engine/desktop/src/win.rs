@@ -14,6 +14,7 @@ use crate::coverage::{Coverage, Rect};
 mod telemetry;
 
 use crate::info;
+use crate::pacing::Pacer;
 use crate::profile::{self, Recorder};
 use metaballs_render::output::FrameTimings;
 use serde_json::json;
@@ -397,7 +398,10 @@ unsafe fn over_desktop(pt: POINT, own: HWND) -> bool {
     if !own.is_null() && (root == own || hit == own) {
         return true;
     }
-    matches!(class_name(root).as_str(), "Progman" | "WorkerW")
+    let mut name = [0u16; 16];
+    let len = GetClassNameW(root, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    let class = &name[..len];
+    class.iter().copied().eq("Progman".encode_utf16()) || class.iter().copied().eq("WorkerW".encode_utf16())
 }
 
 struct Power {
@@ -481,6 +485,8 @@ struct Meter {
     cpu: f64,
     frames: u64,
     system_times: Option<(u64, u64)>,
+    last_publish: f64,
+    settings_minimized: bool,
 }
 
 // ---------------------------------------------------------------- windows and outputs
@@ -621,6 +627,7 @@ unsafe fn write_status(
         "sampleSeconds": elapsed,
         "processCpuSeconds": cpu,
         "settingsOpen": settings_open,
+        "settingsMinimized": meter.settings_minimized,
         "batterySaver": power.saver,
         "version": crate::VERSION,
         "state": state,
@@ -646,6 +653,14 @@ unsafe fn write_status(
             info!("profile ended: {} {:?}", recorder.status.file, recorder.status.error);
         }
     }
+    // Continue profiling every second even when Settings is minimized.
+    // Only the live UI needs status.json at that cadence.
+    if recorder.status.active && (!settings_open || meter.settings_minimized)
+        && recorder.status.elapsed > 0.0 && now - meter.last_publish < 5.0
+    {
+        return;
+    }
+    meter.last_publish = now;
     v["pid"] = json!(std::process::id());
     v["profile"] = json!(recorder.status);
     // Written whole and then renamed, so a reader never sees half a file.
@@ -657,7 +672,7 @@ unsafe fn write_status(
 
 /// DWM composition VBlank timing in our `start`-relative clock: returns
 /// `(vblank_seconds, refresh_period_seconds)` when available.
-unsafe fn dwm_vblank(now: f64, qpc_freq: f64) -> Option<(f64, f64)> {
+unsafe fn dwm_vblank(start: Instant, qpc_freq: f64) -> Option<(f64, f64)> {
     if qpc_freq <= 0.0 {
         return None;
     }
@@ -668,6 +683,7 @@ unsafe fn dwm_vblank(now: f64, qpc_freq: f64) -> Option<(f64, f64)> {
     }
     let mut cur_qpc = 0i64;
     QueryPerformanceCounter(&mut cur_qpc);
+    let now = start.elapsed().as_secs_f64();
     let refresh = info.qpcRefreshPeriod as f64 / qpc_freq;
     if !(0.001..=0.05).contains(&refresh) {
         return None;
@@ -783,13 +799,17 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
     let qpc_freq = qpc_freq_raw as f64;
 
     let start = Instant::now();
+    let mut pacer = Pacer::default();
     let mut next_frame = 0.0f64;
     let mut last_frame = 0.0f64;
     let mut last_poll = -10.0f64;
     let mut last_status = -10.0f64;
     let mut settings_open = false;
     let mut last_recovery = -1e9f64;
-    let mut meter = Meter { at: Instant::now(), cpu: cpu_seconds(), frames: 0, system_times: None };
+    let mut meter = Meter {
+        at: Instant::now(), cpu: cpu_seconds(), frames: 0, system_times: None,
+        last_publish: -10.0, settings_minimized: false,
+    };
     let mut recorder = Recorder::default();
     let mut fps = plan.fps(&cfg.state.params, f64::MAX, engine.gpu.software);
     // Evaluate pause and coverage before submitting even the first frame.
@@ -797,7 +817,9 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
     let mut cursor_hit = None;
     let mut msg: MSG = std::mem::zeroed();
 
+    let mut waited = false;
     'main: loop {
+        let pump_start = recorder.status.active.then(|| start.elapsed().as_secs_f64());
         while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
             if msg.message == WM_QUIT {
                 break 'main;
@@ -893,6 +915,7 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                     }
                 };
                 let mut idle = f64::MAX;
+                let mut input_changed = false;
                 for s in &mut screens {
                     let r = &s.rect;
                     let inside = !s.covered && on_desktop && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
@@ -902,14 +925,16 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                         let ny = 1.0 - (pt.y - r.top) as f32 / (r.bottom - r.top).max(1) as f32 * 2.0;
                         if down && !s.was_down {
                             pointer.press(nx, ny, now);
+                            input_changed = true;
                         } else {
-                            pointer.moved(nx, ny, now);
+                            input_changed |= pointer.moved(nx, ny, now);
                         }
                     } else {
                         pointer.leave();
                     }
                     if !down && s.was_down {
                         pointer.release(now, false);
+                        input_changed = true;
                     }
                     s.was_down = down && (inside || s.was_down);
                     if !s.covered {
@@ -963,30 +988,15 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                 meter.frames += u64::from(presented);
                 rendered = true;
 
-                // Deadline-based pacing, phase-locked to DWM VBlank when the
-                // target frame interval divides the display refresh (e.g. 30/60
-                // fps on 59.94/60/120/180/240 Hz) so frames never beat against
-                // scanout.
                 let interval = 1.0 / fps as f64;
-                let timing = dwm_vblank(now, qpc_freq);
-                if let Some((vblank, refresh)) = timing {
-                    let k = (interval / refresh).round().max(1.0);
-                    let cadence = k * refresh;
-                    if (cadence - interval).abs() <= interval * 0.035 {
-                        let lead = (refresh * 0.25).clamp(0.002, 0.004);
-                        let anchor = vblank - lead;
-                        let base = if now - next_frame > cadence { now + cadence } else { next_frame + cadence };
-                        let phase = ((base - anchor) / refresh).round();
-                        let snapped = anchor + phase * refresh;
-                        next_frame = if snapped <= now + cadence * 0.4 { snapped + cadence } else { snapped };
-                    } else {
-                        next_frame = if now - next_frame > interval { now + interval } else { next_frame + interval };
-                    }
-                } else {
-                    next_frame = if now - next_frame > interval { now + interval } else { next_frame + interval };
-                }
+                next_frame = pacer.next(now, next_frame, interval, || dwm_vblank(start, qpc_freq));
                 if recorder.status.active {
-                    recorder.tick(now, interval, lateness, dt, start.elapsed().as_secs_f64() - now, timing.map(|(_, period)| period), presented, idle < 8.0);
+                    let wake = profile::Wake {
+                        input_changed,
+                        waited,
+                        pump_us: ((now - pump_start.unwrap_or(now)) * 1e6).round() as u64,
+                    };
+                    recorder.tick(now, interval, lateness, dt, start.elapsed().as_secs_f64() - now, pacer.refresh(), presented, idle < 8.0, wake);
                 }
             }
         } else {
@@ -1025,7 +1035,12 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
             }
             power = updated;
             plan = PowerPlan::new(&cfg.state.params, power.on_battery, cfg.app.battery_economy);
+            let was_visible = settings_open && !meter.settings_minimized;
             settings_open = settings_running();
+            meter.settings_minimized = settings_open && IsIconic(FindWindowW(null(), wide(crate::settings::TITLE).as_ptr())) != 0;
+            if settings_open && !meter.settings_minimized && !was_visible {
+                last_status = -10.0;
+            }
             cursor_hit = None;
             if !window && cfg.app.pause_when_covered && pause_reason(&cfg, &power).is_none() {
                 update_coverage(&mut screens);
@@ -1047,7 +1062,7 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                     }
                 }
                 let scale = plan.scale(&cfg.state.params, s.output.size(), s.dpi_scale);
-                s.output.set_presentation(can_stretch && plan.economy, scale);
+                s.output.set_presentation(plan.use_compositor(can_stretch, cfg.app.windows_upscale_on_ac), scale);
             }
             PAUSED_NOW.store(cfg.app.paused, Ordering::Relaxed);
             if let Some(poll) = poll_start {
@@ -1069,12 +1084,13 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                 let t = start.elapsed().as_secs_f64();
                 last_frame = t;
                 next_frame = t;
+                pacer = Pacer::default();
             }
         }
 
         // A recording continues even when settings is closed. Acknowledge
         // start and stop promptly, including when no monitor is visible.
-        let cadence = if settings_open || recorder.status.active { 1.0 } else { 5.0 };
+        let cadence = if (settings_open && !meter.settings_minimized) || recorder.status.active { 1.0 } else { 5.0 };
         if request != NO_REQUEST || finish.is_some() || ((rendered || state != "running") && now - last_status >= cadence) {
             last_status = now;
             write_status(&cfg_dir, &engine, &screens, fps, state, &host, &power, &mut meter, &mut recorder, now, settings_open, finish);
@@ -1090,7 +1106,8 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
             0.5
         };
 
-        if wait > 0.0 {
+        waited = wait > 0.0;
+        if waited {
             if state == "running" && !timer.is_null() {
                 let due = -((wait * 1e7) as i64).max(1); // relative, in 100 ns units
                 if SetWaitableTimer(timer, &due, 0, None, null(), 0) != 0 {

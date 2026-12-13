@@ -56,6 +56,9 @@ fn splat_depth(balls: &[[f32; 4]], zoom: f32) -> (f32, f32) {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Globals {
+    // Shared prefix with PresentParams in blit.wgsl. All full-screen passes use
+    // the same uniform upload and bind group, including the final upscale.
+    post: [f32; 4],
     res: [f32; 2],
     ext: [f32; 2],
     col_a: [f32; 4],
@@ -83,7 +86,6 @@ struct Globals {
     e0: [f32; 4],
     e1: [f32; 4],
     e2: [f32; 4],
-    post: [f32; 4],
     balls: [[f32; 4]; MAX_BALLS],
     /// x = heat, y = support radius R, z = 1/R^2, w = 6/R
     heat: [[f32; 4]; MAX_BALLS],
@@ -92,6 +94,30 @@ struct Globals {
 }
 
 impl Globals {
+    /// Small scenes can compile the march without any dynamic ball
+    /// indexing. Bound the longest possible ray segment by the distance
+    /// between the two outermost support points, including a single
+    /// sphere's diameter. Preserve the variable stride for long rays.
+    fn fixed_count(&self) -> u32 {
+        if self.count == 0 || self.count > 3 {
+            return 0;
+        }
+        let n = self.count as usize;
+        let min_radius = self.balls[..n].iter().map(|b| b[3]).fold(f32::INFINITY, f32::min);
+        // Same budget as long_ray in raymarch.wgsl.
+        let limit = min_radius * 0.65 * self.steps.max(24) as f32;
+        for i in 0..n {
+            for j in i..n {
+                let room = limit - self.heat[i][1] - self.heat[j][1];
+                let delta = |k: usize| self.balls[i][k] - self.balls[j][k];
+                if room <= 0.0 || delta(0).powi(2) + delta(1).powi(2) + delta(2).powi(2) >= room * room {
+                    return 0;
+                }
+            }
+        }
+        self.count
+    }
+
     /// Conservative screen bounds for each finite support. Intersecting two
     /// strip masks gives the candidates for any pixel in two uniform loads.
     fn bin_supports(&mut self) {
@@ -123,15 +149,6 @@ impl Globals {
             }
         }
     }
-}
-
-/// Mirrors `PresentParams` in shaders/blit.wgsl.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct PresentParams {
-    res: [f32; 2],
-    brightness: f32,
-    upscale: f32,
 }
 
 fn v4(c: [f32; 3]) -> [f32; 4] {
@@ -190,8 +207,6 @@ struct GpuTimer {
 pub struct View {
     globals: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
-    present_buf: wgpu::Buffer,
-    present_bind: wgpu::BindGroup,
     instances: wgpu::Buffer,
     instance_data: Vec<f32>,
     internal: (u32, u32),
@@ -222,7 +237,6 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     globals_layout: wgpu::BindGroupLayout,
-    present_params_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     present_layout: wgpu::PipelineLayout,
     blit_shader: wgpu::ShaderModule,
@@ -242,6 +256,7 @@ fn color_target(format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) ->
 }
 
 // A full-screen pass: one triangle, no vertex buffers, no blending.
+#[allow(clippy::too_many_arguments)]
 fn fullscreen(
     device: &wgpu::Device,
     label: &str,
@@ -250,6 +265,7 @@ fn fullscreen(
     vs: &str,
     fs: &str,
     format: wgpu::TextureFormat,
+    constants: &[(&str, f64)],
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -266,7 +282,7 @@ fn fullscreen(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fs),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
             targets: &color_target(format, None),
         }),
         multiview_mask: None,
@@ -279,7 +295,7 @@ struct SceneShader {
     name: &'static str,
     module: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
-    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pipelines: HashMap<(wgpu::TextureFormat, u32), wgpu::RenderPipeline>,
 }
 
 impl SceneShader {
@@ -287,10 +303,12 @@ impl SceneShader {
         Self { name, module, layout: layout.clone(), pipelines: HashMap::new() }
     }
 
-    fn pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
-        self.pipelines.entry(format).or_insert_with(|| {
+    fn pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, fixed_count: u32) -> &wgpu::RenderPipeline {
+        self.pipelines.entry((format, fixed_count)).or_insert_with(|| {
             let fs = if format == SCENE_FORMAT { "fs_scene" } else { "fs_direct" };
-            fullscreen(device, self.name, &self.layout, &self.module, "vs_full", fs, format)
+            let count = [("FIXED_COUNT", f64::from(fixed_count))];
+            let constants = if fixed_count == 0 { &[][..] } else { &count[..] };
+            fullscreen(device, self.name, &self.layout, &self.module, "vs_full", fs, format, constants)
         })
     }
 }
@@ -327,19 +345,6 @@ impl Renderer {
                 count: None,
             }],
         });
-        let present_params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("present params"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<PresentParams>() as u64),
-                },
-                count: None,
-            }],
-        });
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture"),
             entries: &[
@@ -372,13 +377,13 @@ impl Renderer {
         let scene_layout = layout("scene", &[Some(&globals_layout)]);
         let compose_layout = layout("compose", &[Some(&globals_layout), Some(&tex_layout)]);
         let mip_layout = layout("mip", &[Some(&tex_layout)]);
-        let present_layout = layout("present", &[Some(&tex_layout), Some(&present_params_layout)]);
+        let present_layout = layout("present", &[Some(&tex_layout), Some(&globals_layout)]);
 
         let background = SceneShader::new("background", background_shader, &scene_layout);
         let raymarch = SceneShader::new("raymarch", raymarch_shader, &compose_layout);
         let slab = SceneShader::new("slab", slab_shader, &compose_layout);
         let splat_compose = SceneShader::new("splat compose", splat_shader.clone(), &compose_layout);
-        let mip = fullscreen(device, "mip", &mip_layout, &blit_shader, "vs_blit", "fs_mip", FIELD_FORMAT);
+        let mip = fullscreen(device, "mip", &mip_layout, &blit_shader, "vs_blit", "fs_mip", FIELD_FORMAT, &[]);
 
         let additive = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -431,7 +436,6 @@ impl Renderer {
             device: device.clone(),
             queue: queue.clone(),
             globals_layout,
-            present_params_layout,
             tex_layout,
             present_layout,
             blit_shader,
@@ -458,17 +462,6 @@ impl Renderer {
             label: Some("globals"),
             layout: &self.globals_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
-        });
-        let present_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("present params"),
-            size: std::mem::size_of::<PresentParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let present_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present params"),
-            layout: &self.present_params_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: present_buf.as_entire_binding() }],
         });
         let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splat instances"),
@@ -508,8 +501,6 @@ impl Renderer {
         View {
             globals,
             globals_bind,
-            present_buf,
-            present_bind,
             instances,
             instance_data: vec![0.0; MAX_PARTICLES * 5],
             internal: (0, 0),
@@ -619,7 +610,7 @@ impl Renderer {
             return;
         }
         let fs = if format.is_srgb() { "fs_present_srgb" } else { "fs_present" };
-        let pipeline = fullscreen(&self.device, "present", &self.present_layout, &self.blit_shader, "vs_blit", fs, format);
+        let pipeline = fullscreen(&self.device, "present", &self.present_layout, &self.blit_shader, "vs_blit", fs, format, &[]);
         self.present.insert(format, pipeline);
     }
 
@@ -649,7 +640,7 @@ impl Renderer {
         // The far layer's lengths follow the camera's magnification of it.
         let bs = frame.back_scale.max(0.01);
         g.back_a = [(p.back_blur * bs).max(1.5 * px), p.back_fog, 6.0 / (p.back_size.max(0.05) * bs), (p.back_blur / 0.12).min(1.0)];
-        g.post = [frame.derived.brightness, 0.0, 0.0, 0.0];
+        g.post = [frame.derived.brightness, 0.0, 1.0 / w as f32, 1.0 / h as f32];
         g.back_off = frame.back_off;
         g.cam_off = frame.cam_off;
         g.color_mode = d.color_mode;
@@ -701,9 +692,6 @@ impl Renderer {
         } else {
             self.ensure_target(&mut view.scene, "scene", w, h);
             self.present_pipeline(target_format);
-            let upscale = if size.width > w || size.height > h { 1.0 } else { 0.0 };
-            let pp = PresentParams { res: [w as f32, h as f32], brightness: frame.derived.brightness, upscale };
-            self.queue.write_buffer(&view.present_buf, 0, bytemuck::bytes_of(&pp));
         }
 
         let engine = p.effective_engine();
@@ -728,6 +716,7 @@ impl Renderer {
         let f_lone = g_lone * g_lone * g_lone;
 
         let mut g = Self::globals(frame, p, w, h, alpha);
+        g.post[1] = if size.width > w || size.height > h { 1.0 } else { 0.0 };
         let mut field_levels = 0usize;
         match engine {
             EngineKind::Raymarch => {
@@ -760,7 +749,8 @@ impl Renderer {
                 g.e2 = [SPLAT_BULGE, s, offset, 0.0];
             }
         }
-        if engine != EngineKind::Splat {
+        let fixed_count = if engine == EngineKind::Raymarch { g.fixed_count() } else { 0 };
+        if engine != EngineKind::Splat && fixed_count == 0 {
             g.bin_supports();
         }
         self.queue.write_buffer(&view.globals, 0, bytemuck::bytes_of(&g));
@@ -810,7 +800,7 @@ impl Renderer {
             EngineKind::Slab => &mut self.slab,
             EngineKind::Splat => &mut self.splat_compose,
         };
-        let pipeline = shader.pipeline(&self.device, if direct { target_format } else { SCENE_FORMAT });
+        let pipeline = shader.pipeline(&self.device, if direct { target_format } else { SCENE_FORMAT }, fixed_count);
         // The normal budget probe uses just the first and last timestamp.
         // During capture also bracket background/field, shading and upscale.
         let detail = do_time && view.detailed;
@@ -854,7 +844,7 @@ impl Renderer {
             let bg = view.background.as_ref().unwrap();
             {
                 let mut rp = pass(&mut enc, "background", &bg.view, false, Some(0), field_end);
-                rp.set_pipeline(self.background.pipeline(&self.device, SCENE_FORMAT));
+                rp.set_pipeline(self.background.pipeline(&self.device, SCENE_FORMAT, 0));
                 rp.set_bind_group(0, &view.globals_bind, &[]);
                 rp.draw(0..3, 0..1);
             }
@@ -868,7 +858,7 @@ impl Renderer {
             let mut rp = pass(&mut enc, "present", target, false, detail.then_some(4), Some(if detail { 5 } else { 1 }));
             rp.set_pipeline(&self.present[&target_format]);
             rp.set_bind_group(0, &scene.bind, &[]);
-            rp.set_bind_group(1, &view.present_bind, &[]);
+            rp.set_bind_group(1, &view.globals_bind, &[]);
             rp.draw(0..3, 0..1);
         }
         let count = match (detail, direct) {
@@ -950,6 +940,28 @@ mod tests {
         let x = bin(x / g.ext[0]);
         let y = bin(y / g.ext[1]);
         g.strips[x / 4][x % 4] & g.strips[16 + y / 4][y % 4]
+    }
+
+    #[test]
+    fn specialize_only_compact_scenes_with_a_safe_march_budget() {
+        let mut g: Globals = bytemuck::Zeroable::zeroed();
+        g.steps = 32;
+        assert_eq!(g.fixed_count(), 0);
+        for i in 0..3 {
+            g.balls[i] = [i as f32 - 1.0, -0.5, 0.4, 0.6];
+            g.heat[i][1] = 1.2;
+            g.count += 1;
+            assert_eq!(g.fixed_count(), g.count);
+        }
+        g.count = 4;
+        assert_eq!(g.fixed_count(), 0);
+        g.count = 3;
+        g.balls[2][3] = 0.01;
+        g.heat[2][1] = 0.02;
+        assert_eq!(g.fixed_count(), 0, "shrinking pointer needs variable strides");
+        g.count = 2;
+        g.balls[0][2] = -12.0;
+        assert_eq!(g.fixed_count(), 0, "far apart along the view axis");
     }
 
     #[test]

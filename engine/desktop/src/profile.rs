@@ -31,7 +31,7 @@ pub struct Status {
 
 // Column names live in each log. Compact numeric arrays keep a five-minute
 // multi-monitor capture small. All timestamps are relative to recording start.
-const TICKS: [&str; 9] = [
+const TICKS: [&str; 12] = [
     "tUs",
     "intervalUs",
     "targetUs",
@@ -41,7 +41,18 @@ const TICKS: [&str; 9] = [
     "refreshPeriodUs",
     "presented",
     "interacting",
+    "desktopInputChanged",
+    "waited",
+    "messagePumpUs",
 ];
+
+#[derive(Default)]
+pub struct Wake {
+    pub input_changed: bool,
+    pub waited: bool,
+    pub pump_us: u64,
+}
+
 const OUTPUTS: [&str; 15] = [
     "tUs",
     "screen",
@@ -181,7 +192,10 @@ impl Recorder {
                     "Field time includes mip generation. Direct output includes tone mapping in shading and has zero upscale time.",
                     "GPU timestamps exclude the system compositor. Fallback waits are CPU wall time and never GPU samples.",
                     "drawWatts covers the whole computer. CPU percent is relative to one logical core.",
-                    "A late tick woke at least half a target interval late. It need not imply a dropped display frame."
+                    "A late tick woke at least half a target interval late. It need not imply a dropped display frame.",
+                    "interacting includes an 8 s grace period. desktopInputChanged marks a pointer update or button change on the wallpaper.",
+                    "waited indicates an OS wait before this loop. messagePumpUs measures the final message dispatch before a tick.",
+                    "refreshPeriodUs is sampled twice a second when the target interval is not a multiple of the refresh period."
                 ]
             });
             Writer::new(file, &header)
@@ -227,7 +241,7 @@ impl Recorder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn tick(&mut self, now: f64, target: f64, late: f64, dt: f32, work: f64, refresh: Option<f64>, presented: bool, interacting: bool) {
+    pub fn tick(&mut self, now: f64, target: f64, late: f64, dt: f32, work: f64, refresh: Option<f64>, presented: bool, interacting: bool, wake: Wake) {
         let Some(s) = &mut self.session else { return };
         let interval = s.prev_tick.replace(now).map_or(0, |prev| us(now - prev));
         if interval > 0 {
@@ -246,6 +260,9 @@ impl Recorder {
             us(refresh.unwrap_or_default()),
             presented.into(),
             interacting.into(),
+            wake.input_changed.into(),
+            wake.waited.into(),
+            wake.pump_us,
         ]);
     }
 
@@ -371,8 +388,9 @@ mod tests {
         assert!(r.expired(35.0));
         let path = dir.join(DIRECTORY).join(&r.status.file);
         assert!(path.is_file());
-        r.tick(5.1, 0.05, 0.0, 0.05, 0.002, Some(1.0 / 60.0), true, true);
-        r.tick(5.15, 0.05, 0.03, 0.05, 0.001, None, true, true);
+        let wake = Wake { input_changed: true, waited: true, pump_us: 72 };
+        r.tick(5.1, 0.05, 0.0, 0.05, 0.002, Some(1.0 / 60.0), true, true, wake);
+        r.tick(5.15, 0.05, 0.03, 0.05, 0.001, None, true, true, Wake::default());
         let sample = FrameTimings {
             gpu: Some((
                 7,
@@ -388,7 +406,7 @@ mod tests {
         r.poll(5.2, 122);
         r.event(5.3, json!({"state":"paused"}));
         r.sample(6.0, json!({"state":"paused"}), None);
-        r.tick(20.0, 0.05, 0.0, 0.05, 0.002, None, false, false);
+        r.tick(20.0, 0.05, 0.0, 0.05, 0.002, None, false, false, Wake::default());
         r.output(20.0, 0, 0, Shown::Hidden, (0, 0), (0, 0), 1.0, FrameTimings::default());
         r.sample(35.0, json!({"state":"covered"}), Some("duration"));
         assert!(!r.status.active);
@@ -404,6 +422,7 @@ mod tests {
         for (name, columns) in rows[0]["columns"].as_object().unwrap() {
             assert_eq!(rows[1][name][0].as_array().unwrap().len(), columns.as_array().unwrap().len());
         }
+        assert_eq!(&rows[1]["ticks"][0].as_array().unwrap()[9..], &[json!(1), json!(1), json!(72)]);
         let summary = &rows[2]["summary"];
         assert_eq!(summary["reason"], "duration");
         assert_eq!(summary["lateTicks"], 1);

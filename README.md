@@ -63,6 +63,12 @@ the usual settings.
 - For the lowest cost while still animating, pick **Saver** in Performance.
   **Wallpaper → Pause on battery** stops drawing completely.
 
+When plugged in, the app keeps its cubic filter by default. **Wallpaper →
+Use Windows upscaling when plugged in** lets the Windows compositor stretch
+the smaller image on compatible Direct3D 12 displays. It saves a full-screen
+pass while keeping the selected frame rate and internal resolution. Edges can
+look slightly different.
+
 See the [measurements and laptop test instructions](docs/power.md).
 
 ### If something goes wrong
@@ -144,8 +150,10 @@ The settings window writes `config.json` (`%APPDATA%\Metaballs` on Windows,
 second. The wallpaper also writes `metaballs.log` (the previous run is kept as
 `metaballs.log.1`) and `status.json` (state, frame rate, resolution, GPU time,
 CPU, memory, battery) to the same folder: once a second while the settings
-window is open or a profile is recording, every five seconds otherwise. While locked or with the display
-off it can sleep for 30 seconds between checks. System messages still wake it.
+window is visible and every five seconds otherwise. A recording keeps
+sampling about once a second with Settings minimized or closed. Outside a
+recording, the app can sleep for 30 seconds while locked or with the display
+off. System messages still wake it.
 
 The camera is not in the shaders. Blobs are spheres, so the scene turns, scales
 and shifts their centres before handing them to a renderer (`Camera` in
@@ -166,7 +174,12 @@ itself, at most three times in a row. `METABALLS_TEST_CRASH=panic:5` (or
   process sleeps and does not raise the system timer rate.
 - Both the wallpaper and settings preview request the low-power GPU by default.
 - Raymarch and Slab use a low-resolution HDR pass for the background, glow and
-  shadows. The foreground checks only the blobs that can affect each screen region.
+  shadows. Raymarch reuses the intersections of up to three blobs along each ray.
+  For small scenes it can also compile a fixed-size loop. Distant droplets and
+  crowded rays keep the general search.
+- Frame timing follows the compositor when the frame period is close to an
+  integer multiple of the refresh period. Otherwise the app keeps a steady
+  deadline and rechecks the display rate twice a second.
 - The GPU budget in the Power tab can lower the internal resolution further.
   A timestamp query measures one frame roughly once a second on supported GPUs.
 - Extra battery savings limit idle frame rate and adaptive pixel count. With a

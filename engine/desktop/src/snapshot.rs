@@ -216,3 +216,42 @@ fn gpu_tiny_droplet_survives_a_distant_support() {
         }
     }
 }
+
+/// Compare the one-, two- and three-blob pipelines to the masked search on
+/// the same scene. A fourth, offscreen ball forces the generic pipeline.
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn gpu_small_scenes_match_masked_mercury() {
+    let gpu = pollster::block_on(Gpu::new(Gpu::instance(), None, true)).unwrap();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let mut view = renderer.create_view();
+    let mut state = State::fresh();
+    state.apply_look("mercury");
+    state.apply_preset("power", "smooth");
+    let p = &mut state.params;
+    p.count_mul = 0.6;
+    p.size_mul = 1.6;
+    p.halo = 0.0; // the offscreen balls must not change the backdrop
+    let mut scene = Scene::new(p);
+    scene.set_size(640.0, 360.0);
+    for step in 0..180 {
+        scene.advance(1.0 / 60.0, step as f64 / 60.0, p);
+    }
+    assert_eq!(scene.frame.n, 3);
+    for count in 1..=3 {
+        let mut frame = scene.frame.clone();
+        frame.n = count;
+        for extra in &mut frame.pos[count..4] {
+            *extra = [20.0, 20.0, 0.0, 0.1];
+        }
+        let size = (640, 360);
+        for internal in [size, (384, 216)] {
+            frame.n = count;
+            let specialized = renderer.snapshot(&mut view, &frame, p, internal, size);
+            frame.n = 4;
+            let generic = renderer.snapshot(&mut view, &frame, p, internal, size);
+            let error: u64 = specialized.iter().zip(&generic).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            assert!(error < (specialized.len() / 100) as u64, "{count} balls, {internal:?}, error {error}");
+        }
+    }
+}

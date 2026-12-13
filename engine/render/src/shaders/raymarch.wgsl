@@ -15,17 +15,38 @@
 // e0 = threshold T, T^(1/3), camera distance, support multiplier alpha
 // e1 = view_scale (zoom), g_lone^3 (reference AO value for a lone sphere), unused, unused
 
+// Nonzero only when the entire scene fits in Chords and no ray can
+// require a variable stride. The driver can unroll the three short loops.
+override FIXED_COUNT: u32 = 0u;
+
 fn field_mask(p: vec3f, mask: u32) -> f32 {
   var s = 0.0;
   var m = mask;
-  while (m != 0u) {
-    let i = countTrailingZeros(m);
+  for (var slot = 0u; select(m != 0u, (slot < FIXED_COUNT), FIXED_COUNT != 0u); slot++) {
+    let i = select(countTrailingZeros(m), slot, FIXED_COUNT > 0u);
     m &= m - 1u;
     let d = p - G.balls[i].xyz;
     let g = max(1.0 - dot(d, d) * G.heat[i].z, 0.0);
     s += g * g * g;
   }
   return s;
+}
+
+// Each ball's quadratic kernel restricted to a ray is a parabola.
+// Keep up to three in registers for both searching and root refinement.
+struct Chords {
+  center: vec3f,
+  peak: vec3f,
+  inv2: vec3f,
+}
+
+fn ray_field(t: f32, chords: Chords, cached: bool, ro: vec3f, rd: vec3f, mask: u32) -> f32 {
+  if (!cached) {
+    return field_mask(ro + rd * t, mask);
+  }
+  let dt = t - chords.center;
+  let g = max(chords.peak - dt * dt * chords.inv2, vec3f(0.0));
+  return dot(g * g, g);
 }
 
 struct Surf {
@@ -42,8 +63,8 @@ fn eval_surface(p: vec3f, mask: u32, thresh: f32, f_lone: f32) -> Surf {
   var hs = 0.0;
   var rs = 0.0;
   var m = mask;
-  while (m != 0u) {
-    let i = countTrailingZeros(m);
+  for (var slot = 0u; select(m != 0u, (slot < FIXED_COUNT), FIXED_COUNT != 0u); slot++) {
+    let i = select(countTrailingZeros(m), slot, FIXED_COUNT > 0u);
     m &= m - 1u;
     let b = G.balls[i];
     let extra = G.heat[i]; // heat, R, invR2, 6/R
@@ -112,9 +133,10 @@ fn scene_color(in: VsOut) -> vec3f {
   var min_r = 1e9;
   var peak_bound = 0.0;
   var slope_bound = 0.0;
+  var chords: Chords;
   var possible = candidates(in.ndc);
-  while (possible != 0u) {
-    let i = countTrailingZeros(possible);
+  for (var slot = 0u; select(possible != 0u, (slot < FIXED_COUNT), FIXED_COUNT != 0u); slot++) {
+    let i = select(countTrailingZeros(possible), slot, FIXED_COUNT > 0u);
     possible &= possible - 1u;
     let b = G.balls[i];
     let extra = G.heat[i]; // heat, R, invR2, 6/R
@@ -132,7 +154,13 @@ fn scene_color(in: VsOut) -> vec3f {
         // At closest approach each cubic reaches its individual maximum.
         // Their sum bounds the field even when the peaks are at different
         // depths. Bound |grad F| too, to retain the entire grazing AA band.
-        let g = clamp(1.0 - perp2 * extra.z + 1e-4, 0.0, 1.0);
+        let peak = 1.0 - perp2 * extra.z;
+        // Append in mask order. Empty slots contribute zero. Rays with
+        // more intersections use the original mask traversal below.
+        chords.center = vec3f(chords.center.yz, -bb);
+        chords.inv2 = vec3f(chords.inv2.yz, extra.z);
+        chords.peak = vec3f(chords.peak.yz, peak);
+        let g = clamp(peak + 1e-4, 0.0, 1.0);
         peak_bound += g * g * g;
         slope_bound += g * g * extra.w;
         mask |= (1u << i);
@@ -165,18 +193,13 @@ fn scene_color(in: VsOut) -> vec3f {
   // sphere. Solve the chord directly, keeping the same subpixel blending
   // and off-ray AO as the multi-ball path. March from inside as before.
   if ((mask & (mask - 1u)) == 0u && tN > 0.0) {
-    let i = countTrailingZeros(mask);
-    let b = G.balls[i];
-    let oc = ro - b.xyz;
-    let center = -dot(oc, rd);
-    let closest = oc + rd * center;
-    let d2 = dot(closest, closest);
-    let chord2 = b.w * b.w - d2;
+    let center = chords.center.z;
+    let chord2 = (chords.peak.z - G.e0.y) / chords.inv2.z;
     if (chord2 >= 0.0) {
       hit = true;
       t = center - sqrt(chord2);
     } else {
-      let g = max(1.0 - d2 * G.heat[i].z, 0.0);
+      let g = max(chords.peak.z, 0.0);
       graze_t = center;
       graze_f = g * g * g;
     }
@@ -188,34 +211,43 @@ fn scene_color(in: VsOut) -> vec3f {
     // stride only in its neighborhood, or we can exhaust the search
     // before ever reaching the blob.
     let long_ray = tF - t > max_step * f32(max_steps) * 0.5;
+    let cached = FIXED_COUNT > 0u || (!long_ray && countOneBits(mask) <= 3u);
     for (var step = 0u; step < max_steps; step++) {
       let p = ro + rd * t;
       // Evaluate the field and its derivative along the ray together.
       var F = 0.0;
       var dF = 0.0;
       var stride = select(max_step, 1e9, long_ray);
-      var m = mask;
-      while (m != 0u) {
-        let i = countTrailingZeros(m);
-        m &= m - 1u;
-        let d = p - G.balls[i].xyz;
-        let extra = G.heat[i];
-        let d2 = dot(d, d);
-        if (long_ray) {
-          // A support cannot contribute before we reach its boundary.
-          stride = min(stride, max(0.65 * G.balls[i].w, sqrt(d2) - extra.y));
-        }
-        let g = max(1.0 - d2 * extra.z, 0.0);
+      if (cached) {
+        let along = t - chords.center;
+        let g = max(chords.peak - along * along * chords.inv2, vec3f(0.0));
         let g2 = g * g;
-        F += g2 * g;
-        dF -= 6.0 * g2 * extra.z * dot(d, rd);
+        F = dot(g2, g);
+        dF = -6.0 * dot(g2 * chords.inv2, along);
+      } else {
+        var m = mask;
+        while (m != 0u) {
+          let i = countTrailingZeros(m);
+          m &= m - 1u;
+          let d = p - G.balls[i].xyz;
+          let extra = G.heat[i];
+          let d2 = dot(d, d);
+          if (long_ray) {
+            // A support cannot contribute before we reach its boundary.
+            stride = min(stride, max(0.65 * G.balls[i].w, sqrt(d2) - extra.y));
+          }
+          let g = max(1.0 - d2 * extra.z, 0.0);
+          let g2 = g * g;
+          F += g2 * g;
+          dF -= 6.0 * g2 * extra.z * dot(d, rd);
+        }
       }
 
       // A tangent peak can cross the surface even if both endpoints miss.
       if (F < thresh && df_prev > 0.0 && dF <= 0.0 && max(f_prev, F) > thresh * 0.15) {
         let frac = clamp(df_prev / max(df_prev - dF, 1e-7), 0.0, 1.0);
         let tp = mix(t_prev, t, frac);
-        let fp = field_mask(ro + rd * tp, mask);
+        let fp = ray_field(tp, chords, cached, ro, rd, mask);
         if (fp >= thresh) {
           t = tp;
           F = fp;
@@ -254,7 +286,7 @@ fn scene_color(in: VsOut) -> vec3f {
       for (var b = 0u; b < 3u; b++) {
         let frac = clamp((thresh - flo) / max(fhi - flo, 1e-7), 0.1, 0.9);
         let mid = mix(lo, hi, frac);
-        let fm = field_mask(ro + rd * mid, mask);
+        let fm = ray_field(mid, chords, cached, ro, rd, mask);
         if (fm >= thresh) {
           hi = mid;
           fhi = fm;

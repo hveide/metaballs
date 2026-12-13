@@ -3,6 +3,7 @@
 // two in step.
 
 struct Globals {
+  post: vec4f,         // brightness, upscale flag, inverse width and height
   res: vec2f,          // internal render size in pixels
   ext: vec2f,          // half extents of the view in world units (short side = 1)
   col_a: vec4f,        // blob colour, cool
@@ -30,7 +31,6 @@ struct Globals {
   e0: vec4f,           // renderer-specific, see each shader
   e1: vec4f,
   e2: vec4f,
-  post: vec4f,         // brightness, unused, unused, unused
   balls: array<vec4f, 24>, // x, y, z, radius
   heat: array<vec4f, 24>,  // x = heat, y = support radius R, z = 1/R^2, w = 6/R
   strips: array<vec4u, 32>,

@@ -38,6 +38,11 @@ are excluded.
 
 - `ticks` measures wall-clock intervals, requested cadence, wake lateness,
   simulated time, time spent in the host, display period and interaction state.
+  In 1.2.2 and later, `desktopInputChanged` distinguishes a new pointer update
+  from the eight-second interaction window. `waited` indicates that the host
+  performed an OS wait before this loop. `messagePumpUs` times the final
+  Windows message dispatch before a frame. Use the header's column names to
+  read each version. The reported refresh period can be cached for 0.5 s.
 - `outputs` measures each attempted frame on each screen. It includes the
   resolution, blob counts, acquisition, simulation, submission, presentation,
   blocking waits and surface failures.
@@ -51,12 +56,25 @@ are excluded.
   settings, power, displays and pause state.
 - `telemetry` includes the current process counters, memory, CPU frequency,
   desktop-wide compositor counters and battery readings when available.
+  `settingsOpen` includes minimized windows. From 1.2.2, `settingsMinimized`
+  reports the minimized state separately.
   The first sample provides a baseline and can include pre-recording activity.
   Battery power includes the entire laptop. Desktop counters include other
   applications. Missing readings can be null.
 - The final record summarizes frame intervals, CPU wall time and sampled GPU
   time, including the median, 95th and 99th percentiles and maximum.
   Completed lines remain readable if the program exits unexpectedly.
+
+## Compare upscaling on AC
+
+Use the same look, settings and desktop activity for both recordings. Leave
+**Wallpaper → Use Windows upscaling when plugged in** off in the first run,
+then enable it for the second. **Performance → Upscaling** reports the filter
+actually used. With Windows scaling, the swapchain uses the internal render
+size and the app's upscale timestamp is zero. Windows still has to composite
+the frame. The option applies to Direct3D 12 window swapchains and does not
+change battery settings. The alternative Vulkan and DirectComposition paths
+keep the app's filter.
 
 ## Quick check
 

@@ -23,6 +23,11 @@ impl PowerPlan {
         if self.economy && idle >= 8.0 { fps.min(15.0) } else { fps }
     }
 
+    /// A separate opt-in on AC keeps the cubic filter for existing installs.
+    pub fn use_compositor(self, can_stretch: bool, on_ac: bool) -> bool {
+        can_stretch && (self.economy || (!self.battery && on_ac))
+    }
+
     /// Cap the pixel count *before* applying the preset's render scale.
     /// Balanced at 16:9 tops out at 800x450, even on a 4K panel. Never
     /// increase an existing DPI reduction or override a fixed-resolution look.
@@ -91,6 +96,18 @@ mod tests {
         p.auto_saver = false;
         assert_eq!(fps(&p, true, true, 9.0, false), 30.0);
         assert!(!PowerPlan::new(&p, true, true).economy);
+    }
+
+    #[test]
+    fn scaling_opt_in_only_affects_supported_ac_outputs() {
+        let p = metaballs_core::State::fresh().params;
+        let ac = PowerPlan::new(&p, false, true);
+        assert!(!ac.use_compositor(true, false));
+        assert!(ac.use_compositor(true, true));
+        assert!(!ac.use_compositor(false, true));
+        assert_eq!(ac.fps(&p, 60.0, false), p.fps);
+        assert!(PowerPlan::new(&p, true, true).use_compositor(true, false));
+        assert!(!PowerPlan::new(&p, true, false).use_compositor(true, true));
     }
 
     #[test]

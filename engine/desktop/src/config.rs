@@ -25,13 +25,15 @@ pub struct AppSettings {
     pub low_power_gpu: bool,
     /// When the battery cap is on, also reduce idle cadence and presentation cost.
     pub battery_economy: bool,
+    /// Hand off scaling on AC as well, without changing resolution or cadence.
+    pub windows_upscale_on_ac: bool,
     /// Rendering stopped by the user.
     pub paused: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { pause_when_covered: true, pause_on_battery_saver: true, pause_on_battery: false, primary_only: false, low_power_gpu: true, battery_economy: true, paused: false }
+        AppSettings { pause_when_covered: true, pause_on_battery_saver: true, pause_on_battery: false, primary_only: false, low_power_gpu: true, battery_economy: true, windows_upscale_on_ac: false, paused: false }
     }
 }
 
@@ -182,6 +184,7 @@ mod tests {
         let mut c = Config::default();
         c.state.apply_look("mercury");
         c.app.paused = true;
+        c.app.windows_upscale_on_ac = true;
         assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
         // Missing sections and unknown keys fall back to defaults instead of failing.
         let partial = Config::from_json(r#"{"params":{"blend":0.9,"notAKey":1},"app":{"paused":true,"future":3}}"#).unwrap();

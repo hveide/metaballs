@@ -6,9 +6,11 @@
 //    Interleaved Gradient Noise dithering so dark gradients never band.
 
 struct PresentParams {
-  res: vec2f,        // source scene texture dimensions
+  // Same prefix as Globals in common.wgsl.
   brightness: f32,
   upscale: f32,      // > 0.5 when output is larger than scene texture
+  inv_size: vec2f,
+  res: vec2f,
 }
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -39,22 +41,18 @@ fn fs_mip(in: BlitOut) -> @location(0) vec4f {
 // upscaled silhouettes) while staying far smoother than plain bilinear on
 // 0.5x internal renders.
 fn sample_bicubic(uv: vec2f, tex_size: vec2f) -> vec3f {
-  let inv_size = 1.0 / tex_size;
   let tc = uv * tex_size - 0.5;
   let f = fract(tc);
   let i = tc - f;
 
-  let f2 = f * f;
-  let f3 = f2 * f;
-  let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);
-  let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);
-  let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);
-  let w3 = f3 * (1.0 / 6.0);
-
-  let g0 = w0 + w1;
-  let g1 = w2 + w3;
-  let h0 = (i - 0.5 + w1 / g0) * inv_size;
-  let h1 = (i + 1.5 + w3 / g1) * inv_size;
+  // Group the four B-spline weights in pairs. About the midpoint the
+  // second pair's sum is an odd cubic plus 1/2. Only the two outside
+  // weights are needed to place the hardware bilinear samples.
+  let t = f - 0.5;
+  let g1 = 0.5 + t * (0.75 - (1.0 / 3.0) * t * t);
+  let r = 1.0 - f;
+  let h0 = (i + 0.5 - (r * r * r) / (6.0 * (1.0 - g1))) * P.inv_size;
+  let h1 = (i + 1.5 + (f * f * f) / (6.0 * g1)) * P.inv_size;
 
   let c00 = textureSampleLevel(src_tex, src_smp, vec2f(h0.x, h0.y), 0.0).rgb;
   let c10 = textureSampleLevel(src_tex, src_smp, vec2f(h1.x, h0.y), 0.0).rgb;
