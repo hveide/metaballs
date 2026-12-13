@@ -7,6 +7,8 @@
 //!   metaballs quit            stop the running wallpaper
 //!   metaballs set ...         change saved settings: --look id, --preset cat=id,
 //!                             --set key=value, --pause, --resume, --reset
+//!   metaballs bake [--seconds auto] [--fps 60] [--size 1920x1080] [--parallax] [--play]
+//!   metaballs live           return to live rendering
 //!   metaballs snapshot ...    render one frame to a PNG (see snapshot.rs)
 //!   metaballs install         register the copy being run (used by install.ps1)
 //!   metaballs uninstall       remove it again
@@ -27,6 +29,7 @@ mod runner;
 mod profile;
 mod settings;
 mod snapshot;
+mod video;
 #[cfg(windows)]
 mod win;
 
@@ -65,6 +68,8 @@ fn main() {
             win::start_wallpaper();
             settings::run()
         }
+        Some("bake") => video::command(&args[1..]),
+        Some("live") => config::set_command(&["--live".into()]),
         Some("snapshot") => snapshot::run(&args[1..]),
         Some("set") => config::set_command(&args[1..]),
         Some("version") => {

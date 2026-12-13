@@ -28,15 +28,28 @@ by itself whenever you sign in.
 | Looks | Fourteen ready-made combinations. Start here. |
 | General | Blob size, blob amount, speed and brightness. These stay as you set them when you pick another look. |
 | Camera | Zoom, position, viewing angle, and a slow automatic orbit. Also kept across looks. |
+| Video | Bake a seamless MP4, choose a playback mode and see file size and time estimates. |
 | Performance | Live frame rate, resolution, GPU and CPU load, battery draw, cost estimates for the Power presets and a button to record a profile. |
 | Wallpaper | Start with Windows, pause rules (covered desktop, battery, battery saver), main screen only, which GPU to use, version, update command. |
 | Fine-tune row | Every detail of a look: simulation, far layer, renderer, material, colors, pointer interaction, tuning and power. Each tab has presets and sliders. |
 
-Changes apply to the wallpaper as you make them.
+In Live mode, changes apply to the wallpaper as you make them.
 
 **Interaction → None** stops pointer effects, camera parallax and the
 interaction frame-rate boost. Your parallax setting stays saved for the next
 interactive preset. The wallpaper's own motion continues.
+
+### Bake a video
+
+Set up a look, open **Video** and click **Bake and use video**. The first
+bake defaults to high quality at 60 fps. **Auto** extends the loop for slow
+motion. **Bake parallax** adds a repeating camera movement. For a smaller
+file and less decoding work, try **Small** at 24 or 30 fps. You can minimize
+Settings while baking. Closing Settings cancels an unfinished bake.
+
+Once the file is ready, Windows plays it without running the live simulation.
+Select **Live** to restore interaction. Edits to the look affect the next bake.
+See [Video settings, estimates and test results](docs/video.md).
 
 ### Record a performance log
 
@@ -154,6 +167,8 @@ The Windows program is the single file
 | `metaballs window [--battery]` | Test in an ordinary window on Windows. The flag simulates unplugging. |
 | `metaballs quit` | Stop the running wallpaper (Windows). |
 | `metaballs set [--look id] [--preset cat=id] [--set key=value] [--pause] [--resume] [--reset]` | Change the saved settings; a running wallpaper follows. |
+| `metaballs bake [--quality high] [--seconds auto] [--fps 60] [--parallax] [--play]` | Save an MP4 using the current settings. Add `--play` to select it. |
+| `metaballs live`, `metaballs set --video` | Switch to Live or resume the selected video. |
 | `metaballs snapshot --out f.png [--look id] [--preset cat=id] [--set key=value] [--size WxH] [--advance s] [--bench n] [--battery] [--compositor]` | Render one frame without a window. See [benchmark flags](docs/power.md). |
 
 The settings window writes `config.json` (`%APPDATA%\Metaballs` on Windows,

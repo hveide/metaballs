@@ -2,6 +2,8 @@
 //! Every change is written to the config file, which the wallpaper process
 //! picks up within half a second.
 
+mod video;
+
 use crate::config::{self, AppSettings, Config};
 use crate::profile;
 use crate::runner::PowerPlan;
@@ -19,7 +21,7 @@ const LABEL_WIDTH: f32 = 150.0;
 /// egui samples textures as display-ready values, which is what the renderer writes.
 const PREVIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Tabs for everyday use; the lab's categories follow on a second row.
-const MAIN_TABS: [(&str, &str); 5] = [("looks", "Looks"), ("general", "General"), ("camera", "Camera"), ("performance", "Performance"), ("app", "Wallpaper")];
+const MAIN_TABS: [(&str, &str); 6] = [("looks", "Looks"), ("general", "General"), ("camera", "Camera"), ("video","Video"), ("performance", "Performance"), ("app", "Wallpaper")];
 /// Samples kept for the graphs on the Performance tab (one a second).
 const HISTORY: usize = 90;
 
@@ -75,6 +77,16 @@ struct Live {
     battery_percent: Option<u8>,
     draw_watts: Option<f32>,
     screens: Vec<LiveScreen>,
+    video: Option<VideoStatus>,
+    video_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct VideoStatus {
+    path: String,
+    loops: u64,
+    waits: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -102,6 +114,7 @@ impl Live {
 }
 
 struct App {
+    video: video::Panel,
     cfg: Config,
     /// When the config last changed and has not been written yet.
     dirty: Option<Instant>,
@@ -140,16 +153,18 @@ impl App {
         let view = renderer.create_view();
         let cfg = Config::load();
         let scene = Scene::new(&cfg.state.params);
+        let initial_tab = if cfg.app.video.enabled { "video" } else { "looks" };
         cc.egui_ctx.global_style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
             s.spacing.slider_width = 130.0;
         });
         Ok(App {
+            video: video::Panel::default(),
             cfg,
             dirty: None,
             watcher: config::Watcher::new(),
             // METABALLS_TAB opens a given tab, for screenshots in tests.
-            tab: std::env::var("METABALLS_TAB").unwrap_or("looks".into()),
+            tab: std::env::var("METABALLS_TAB").unwrap_or(initial_tab.into()),
             renderer,
             view,
             scene,
@@ -225,19 +240,27 @@ impl App {
         let rect = ui.available_rect_before_wrap();
         // The preview is a second renderer. Don't let it compete with the
         // wallpaper while measuring it, even when changing tabs.
-        if self.running && self.live.as_ref().is_some_and(|l| l.profile.active) {
+        let baking = self.video.busy();
+        if baking || self.running && self.live.as_ref().is_some_and(|l| l.profile.active) {
             ui.allocate_rect(rect, egui::Sense::hover());
             if let Some(preview) = &self.preview {
                 let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
                 ui.painter().image(preview.id, rect, uv, egui::Color32::WHITE);
             }
             ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(138));
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Preview paused during recording", egui::FontId::proportional(17.0), egui::Color32::WHITE);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, if baking { "Baking video…" } else { "Preview paused during recording" }, egui::FontId::proportional(17.0), egui::Color32::WHITE);
             ui.ctx().request_repaint_after(Duration::from_millis(if self.profile_request.is_some() { 200 } else { 1000 }));
             return;
         }
+        if self.cfg.app.video.enabled && self.live.as_ref().is_none_or(|l| l.video_error.is_none())
+            && matches!(self.tab.as_str(), "video" | "performance" | "app") {
+            if let Some(clip) = self.cfg.app.video.clip.filter(|c| c.valid()) {
+                self.video.still(ui, rect, clip);
+                return;
+            }
+        }
         let p = &self.cfg.state.params;
-        let interactive = p.interaction_enabled();
+        let interactive = p.interaction_enabled() && !self.cfg.app.video.enabled;
         let response = ui.allocate_rect(rect, if interactive { egui::Sense::click_and_drag() } else { egui::Sense::hover() });
         let Some(rs) = frame.wgpu_render_state() else { return };
         let ppp = ui.ctx().pixels_per_point();
@@ -318,10 +341,10 @@ impl App {
 
     // ------------------------------------------------------------ controls
 
-    // ------------------------------------------------------------ controls
-
     fn tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding.x = 3.0;
             for (id, label) in MAIN_TABS {
                 ui.selectable_value(&mut self.tab, id.to_string(), label);
             }
@@ -476,7 +499,7 @@ impl App {
         ui.horizontal(|ui| {
             let label = if self.profile_request.is_some() { "Waiting…" } else if rec.active { "Stop and save" } else { "Record profile" };
             let button = egui::Button::new(label).min_size(egui::vec2(115.0, 27.0));
-            if ui.add_enabled(self.profile_request.is_none(), button).clicked() {
+            if ui.add_enabled(self.profile_request.is_none() && !self.video.busy(), button).clicked() {
                 command = Some(if rec.active { 0 } else { self.duration });
             }
             if rec.active {
@@ -567,7 +590,7 @@ impl App {
                 ui.label(value);
                 ui.end_row();
             };
-            row(ui, "State", if live.software { format!("{}, software rendering", live.state) } else { live.state.clone() });
+            row(ui, "State", if live.software && live.video.is_none() { format!("{}, software rendering", live.state) } else { live.state.clone() });
             row(ui, "Frame rate", format!("{:.0} of {:.0} fps", live.actual_fps, live.fps));
             let more = if live.screens.len() > 1 { format!(", {} screens", live.screens.len()) } else { String::new() };
             row(
@@ -585,7 +608,7 @@ impl App {
             if screen.scale < 0.995 && screen.internal[0] != 0 {
                 row(ui, "Auto scale", format!("lowered to {:.0}% to stay in budget", screen.scale * 100.0));
             }
-            if screen.internal != screen.size && screen.internal[0] != 0 {
+            if live.video.is_none() && screen.internal != screen.size && screen.internal[0] != 0 {
                 let filter = if screen.adaptive_upscaling_active {
                     "Windows (auto)"
                 } else if screen.compositor_scales {
@@ -595,11 +618,16 @@ impl App {
                 };
                 row(ui, "Upscaling", filter.into());
             }
-            row(ui, "GPU time per frame", format!("{:.2} ms", screen.gpu_ms));
-            if live.software {
-                row(ui, "Rendering load", format!("{load:.0}% of one core's time"));
+            if let Some(v) = &live.video {
+                row(ui, "Playback", v.path.clone());
+                row(ui, "Video", format!("{} loops, {} decoder waits",v.loops,v.waits));
             } else {
-                row(ui, "GPU load", format!("{load:.1}% (budget {:.0}%)", p.gpu_budget));
+                row(ui, "GPU time per frame", format!("{:.2} ms", screen.gpu_ms));
+                if live.software {
+                    row(ui, "Rendering load", format!("{load:.0}% of one core's time"));
+                } else {
+                    row(ui, "GPU load", format!("{load:.1}% (budget {:.0}%)", p.gpu_budget));
+                }
             }
             row(ui, "CPU", format!("{:.1}% of one core", live.cpu_percent));
             row(ui, "Memory", format!("{:.0} MB", live.mem_mb));
@@ -614,6 +642,13 @@ impl App {
         });
 
         ui.add_space(6.0);
+        if live.video.is_some() {
+            ui.weak("Video decoding and presentation run outside the live renderer. Its GPU timestamp estimates are unavailable.");
+            return;
+        }
+        if let Some(e) = &live.video_error {
+            ui.colored_label(ui.visuals().error_fg_color,format!("{e} Using Live."));
+        }
         let top = self.history.iter().fold(1.0f32, |m, v| m.max(v[0]).max(v[1]));
         // A round scale a little above the highest sample.
         let max = [2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 400.0].into_iter().find(|m| *m >= top * 1.1).unwrap_or(800.0);
@@ -823,6 +858,15 @@ fn diagnostics() -> String {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_bake(ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.video.cancel();
+        let _ = self.flush_settings();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Minimized windows need no preview or status polling. Finish
         // debounced writes first, including changes just before minimizing.
@@ -837,10 +881,18 @@ impl eframe::App for App {
             ui.add_space(4.0);
             self.tabs(ui);
             ui.separator();
+            if self.tab != "video" && (self.cfg.app.video.enabled || self.video.busy()) {
+                ui.horizontal_wrapped(|ui| {
+                    let msg = if self.video.busy() { "Baking video…" } else { "Video mode · Bake again to apply edits." };
+                    ui.weak(msg);
+                    if ui.button("Video").clicked() { self.tab = "video".into(); }
+                });
+            }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let tab = self.tab.clone();
                 match tab.as_str() {
                     "looks" => self.looks(ui),
+                    "video" => self.video_tab(ui),
                     "performance" => self.performance(ui),
                     "app" => self.app_tab(ui),
                     id => self.category(ui, id),

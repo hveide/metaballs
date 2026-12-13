@@ -1205,10 +1205,11 @@ dependencies = [
 
 [[package]]
 name = "metaballs"
-version = "1.2.3"
+version = "1.3.0"
 dependencies = [
  "eframe",
  "embed-resource",
+ "libloading",
  "log",
  "metaballs-core",
  "metaballs-render",
@@ -1218,12 +1219,13 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "metaballs-core"
-version = "1.2.3"
+version = "1.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1231,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "metaballs-render"
-version = "1.2.3"
+version = "1.3.0"
 dependencies = [
  "bytemuck",
  "log",

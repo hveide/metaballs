@@ -389,7 +389,8 @@ fn configuration(cfg: &Config, start_with_windows: bool) -> Value {
     json!({
         "params": cfg.state.params, "presets": cfg.state.sel, "app": cfg.app,
         "startWithWindows": start_with_windows,
-        "interactionEnabled": resolved.interaction_enabled(),
+        "wallpaperMode": if cfg.app.video.enabled { "video" } else { "live" },
+        "interactionEnabled": !cfg.app.video.enabled && resolved.interaction_enabled(),
         "effectiveEngine": resolved.effective_engine(),
         "effectiveTuning": {
             "size": resolved.size, "count": resolved.count, "particles": resolved.particles, "speed": resolved.speed

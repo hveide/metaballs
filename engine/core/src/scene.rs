@@ -323,6 +323,12 @@ impl Scene {
     /// Advance by `dt` seconds of real time and rebuild `frame`. `now` is in
     /// seconds on the same clock the pointer was fed with.
     pub fn advance(&mut self, dt: f32, now: f64, p: &Params) {
+        self.advance_with_camera(dt, now, p, None);
+    }
+
+    /// An offline camera track can supply a precise offset without synthesizing
+    /// pointer input, changing physics, or smoothing across the loop boundary.
+    pub fn advance_with_camera(&mut self, dt: f32, now: f64, p: &Params, camera_offset: Option<[f32; 2]>) {
         self.sync(p);
         self.ensure_sim();
         let p = &self.resolved;
@@ -347,6 +353,9 @@ impl Scene {
         self.backdrop.advance(sim_dt, p);
 
         self.update_rig(dt);
+        if let Some(offset) = camera_offset {
+            self.frame.cam_off = offset;
+        }
         (self.pointer.x, self.pointer.y, self.pointer.vx, self.pointer.vy) = on_screen;
         self.build();
     }

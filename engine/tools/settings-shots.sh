@@ -14,7 +14,7 @@ for tab in $*; do
   i=0
   ( while [ \$i -lt 6 ]; do
       i=\$((i+1))
-      printf '{"version":"1.2.3","sampleSeconds":1,"state":"running","fps":30,"actualFps":%s,"cpuPercent":%s,"memMb":112.4,"uptime":%s,"gpu":"Example GPU (Dx12, IntegratedGpu)","software":false,"onBattery":true,"batteryPercent":78,"drawWatts":11.3,"screens":[{"size":[2560,1600],"internal":[1024,640],"scale":1.0,"dpiScale":1.5,"gpuMs":%s,"covered":false,"frames":10}]}' "29.\$i" "1.\$i" "\$i" "0.6\$i" > $home/status.json
+      printf '{"version":"1.3.0","sampleSeconds":1,"state":"running","fps":30,"actualFps":%s,"cpuPercent":%s,"memMb":112.4,"uptime":%s,"gpu":"Example GPU (Dx12, IntegratedGpu)","software":false,"onBattery":true,"batteryPercent":78,"drawWatts":11.3,"screens":[{"size":[2560,1600],"internal":[1024,640],"scale":1.0,"dpiScale":1.5,"gpuMs":%s,"covered":false,"frames":10}]}' "29.\$i" "1.\$i" "\$i" "0.6\$i" > $home/status.json
       sleep 1
     done ) &
   METABALLS_TAB=\$tab $here/../target/debug/metaballs settings > $home/out.txt 2>&1 &

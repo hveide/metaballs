@@ -30,6 +30,7 @@ pub struct AppSettings {
     pub windows_upscale_on_ac: bool,
     /// Let adaptive resolution drop the cubic pass on a saturated iGPU.
     pub adaptive_upscale_on_ac: bool,
+    pub video: crate::video::Settings,
     /// Rendering stopped by the user.
     pub paused: bool,
 }
@@ -58,6 +59,7 @@ impl Default for AppSettings {
             battery_economy: true,
             windows_upscale_on_ac: false,
             adaptive_upscale_on_ac: true,
+            video: Default::default(),
             paused: false,
         }
     }
@@ -161,6 +163,11 @@ pub fn set_command(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
+            "--live" => cfg.app.video.enabled = false,
+            "--video" => {
+                if cfg.app.video.clip.is_none() { return Err("Bake a video first.".into()); }
+                cfg.app.video.enabled = true;
+            }
             "--pause" => cfg.app.paused = true,
             "--resume" => cfg.app.paused = false,
             "--reset" => cfg = Config::default(),

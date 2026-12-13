@@ -79,6 +79,24 @@ when Scene parallax is nonzero. Select Push again to check that it responds.
   time, including the median, 95th and 99th percentiles and maximum.
   Completed lines remain readable if the program exits unexpectedly.
 
+## Compare Video and Live
+
+In 1.3.0, `configuration.wallpaperMode` records the selected mode. A saved
+clip includes its duration, frame rate, quality, resolution, baked parallax,
+file size and elapsed bake time. The file path stays local.
+
+During playback, `telemetry.video` reports the presentation path, frames,
+loops and waits for the decoder queue. The waits include startup. Look at
+their change over time. `videoError` reports a fallback to Live. The output
+timings cover the host's presentation work. The asynchronous decoder runs
+outside the live renderer and its GPU timestamp queries. A missing GPU timer
+does not mean zero power use.
+
+Compare the same look on battery, at fixed display brightness and refresh
+rate, with Settings minimized. Try Live with Interaction set to None, then
+a [baked video](video.md) at a similar cadence. Compare whole-laptop
+discharge rates over several minutes and include a paused baseline.
+
 ## Compare upscaling on AC
 
 Use the same look, settings and desktop activity for both recordings. Under

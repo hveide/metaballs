@@ -14,6 +14,7 @@ use crate::coverage::{Coverage, Rect};
 mod telemetry;
 
 use crate::info;
+use crate::video::{Clip, playback::{Display,Player}};
 use crate::pacing::Pacer;
 use crate::profile::{self, Recorder};
 use metaballs_render::output::FrameTimings;
@@ -479,8 +480,50 @@ unsafe fn memory_mb() -> f32 {
     m.WorkingSetSize as f32 / (1024.0 * 1024.0)
 }
 
-/// Measures usage between two status reports.
+/// The decoder is shared by all visible screens.
+#[derive(Default)]
+struct Video {
+    requested: Option<Clip>,
+    player: Option<Player>,
+    error: Option<String>,
+}
+
+impl Video {
+    fn reset(&mut self, screens: &mut [Screen]) {
+        for s in screens {
+            s.video = None;
+            s.was_down = false;
+            s.output.scene.pointer.clear();
+            s.output.reset_upscaling();
+            s.hidden_until = 0.0;
+        }
+        self.player = None;
+    }
+
+    fn fail(&mut self, screens: &mut [Screen], error: String) {
+        info!("Video unavailable, resuming live wallpaper: {error}");
+        self.reset(screens);
+        self.error = Some(error);
+    }
+
+    fn update(&mut self, screens: &mut [Screen], cfg: &Config, software: bool) {
+        let v = &cfg.app.video;
+        let selection = if v.enabled { v.clip } else { None };
+        if self.requested == selection { return; }
+        self.reset(screens);
+        self.requested = selection;
+        self.error = None;
+        if let Some(clip) = selection {
+            match Player::new(clip,cfg.app.low_power_gpu,software) {
+                Ok(player) => self.player = Some(player),
+                Err(e) => self.fail(screens,e),
+            }
+        }
+    }
+}
+
 struct Meter {
+    video: Video,
     at: Instant,
     cpu: f64,
     frames: u64,
@@ -497,6 +540,7 @@ struct Screen {
     rect: RECT,
     dpi_scale: f32,
     output: Output,
+    video: Option<Display>,
     /// Since when every frame has failed, if they have.
     failing_since: Option<f64>,
     covered: bool,
@@ -604,6 +648,16 @@ unsafe fn write_status(
         .iter()
         .map(|s| {
             let (w, h) = s.output.size();
+            if let Some(player) = &meter.video.player {
+                return json!({
+                    "surface": s.video.as_ref().map(Display::size).unwrap_or_default(),
+                    "internal": player.clip.size(), "size": [w,h], "dpiScale":s.dpi_scale,
+                    "frames":s.output.frames, "covered":s.covered, "scale":1.0,
+                    "compositorScales":player.uses_dxgi(), "hardwareTimer":false,"format":"BGRA8",
+                    "presentMode": if player.uses_dxgi() { "Video DXGI" } else { "Video GDI" },
+                    "videoFrames": s.video.as_ref().map_or(0, |v| v.frames),
+                });
+            }
             let (iw, ih) = s.output.internal();
             let surface = s.output.presentation();
             json!({
@@ -643,6 +697,11 @@ unsafe fn write_status(
         "onBattery": power.on_battery,
         "batteryPercent": power.percent,
         "drawWatts": battery.and_then(battery_draw_watts),
+        "videoError": meter.video.error,
+        "video": meter.video.player.as_ref().map(|p|json!({
+            "path":p.path_name(), "frames":p.frames, "waits":p.waits,
+            "loops":p.frames/p.clip.frames() as u64, "clip":p.clip,
+        })),
         "pointer": screens.iter().any(|s| s.output.scene.pointer.inside),
         "screens": list,
     });
@@ -789,7 +848,7 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                 let (w, h) = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
                 info!("screen {}x{} at {},{} scale {scale}", w, h, rect.left, rect.top);
                 let output = Output::new(engine, surface, w, h, scale, &cfg.state.params);
-                Screen { hwnd, rect, dpi_scale: scale, output, failing_since: None, covered: false, hidden_until: 0.0, was_down: false }
+                Screen { hwnd, rect, dpi_scale: scale, output, video: None, failing_since: None, covered: false, hidden_until: 0.0, was_down: false }
             })
             .collect()
     };
@@ -810,6 +869,7 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
     let mut settings_open = false;
     let mut last_recovery = -1e9f64;
     let mut meter = Meter {
+        video: Video::default(),
         at: Instant::now(), cpu: cpu_seconds(), frames: 0, system_times: None,
         last_publish: -10.0, settings_minimized: false,
     };
@@ -895,7 +955,7 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
 
                 let mut idle = f64::MAX;
                 let mut input_changed = false;
-                if cfg.state.params.interaction_enabled() {
+                if !cfg.app.video.enabled && cfg.state.params.interaction_enabled() {
                     // The desktop gets no mouse messages of its own (the icon view
                     // takes them), so ask where the cursor is.
                     let mut pt = POINT { x: 0, y: 0 };
@@ -938,8 +998,24 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                     }
                 }
 
-                fps = plan.fps(&cfg.state.params, idle, engine.gpu.software);
-                let dt = stabilize_dt(raw_dt, fps);
+                let mut video_ready = false;
+                if let Some(player) = &mut meter.video.player {
+                    match player.next() {
+                        Ok(ready) => video_ready = ready,
+                        Err(e) => meter.video.fail(&mut screens, e),
+                    }
+                }
+                let video = meter.video.player.as_ref();
+                fps = if let Some(player) = video {
+                    let rate = player.clip.options.fps as f32;
+                    if plan.economy { rate.min(15.0) }
+                    else if power.on_battery && cfg.state.params.auto_saver { rate.min(20.0) }
+                    else { rate }
+                } else {
+                    plan.fps(&cfg.state.params, idle, engine.gpu.software)
+                };
+                let dt = if video.is_some() { 0.0 } else { stabilize_dt(raw_dt, fps) };
+                let mut video_error = None;
                 let mut presented = false;
                 let lateness = now - next_frame;
                 for (index, s) in screens.iter_mut().enumerate() {
@@ -949,6 +1025,21 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                     }
                     let mut timing = FrameTimings::default();
                     let active = recorder.status.active;
+                    if let Some(player) = video {
+                        if !video_ready { continue; }
+                        let start_present = active.then(Instant::now);
+                        if let Err(e) = player.show(&mut s.video, s.hwnd, s.output.size()) {
+                            video_error = Some(e);
+                            break;
+                        }
+                        presented = true;
+                        s.output.frames += 1;
+                        if let Some(mark) = start_present {
+                            timing.present_us = mark.elapsed().as_micros() as u64;
+                            recorder.output(now, index, s.output.frames, Shown::Yes, player.clip.size(), (0,0), 1.0, timing);
+                        }
+                        continue;
+                    }
                     let scale = s.output.scale();
                     let shown = s.output.frame_timed(&mut engine, &cfg.state.params, dt, now, fps, active.then_some(&mut timing));
                     if active {
@@ -979,13 +1070,22 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
                         }
                     }
                 }
+                if let Some(e) = video_error {
+                    meter.video.fail(&mut screens,e);
+                }
                 // Count one tick across all screens. A hidden monitor may
                 // have a higher lifetime frame count than a visible one.
                 meter.frames += u64::from(presented);
                 rendered = true;
 
                 let interval = 1.0 / fps as f64;
-                next_frame = pacer.next(now, next_frame, interval, || dwm_vblank(start, qpc_freq));
+                // Keep the file's fixed timebase, without querying DWM or
+                // trying to catch up with a burst of frames after a stall.
+                next_frame = if meter.video.player.is_some() {
+                    if now - next_frame > interval * 0.5 { now + interval } else { next_frame + interval }
+                } else {
+                    pacer.next(now, next_frame, interval, || dwm_vblank(start, qpc_freq))
+                };
                 if recorder.status.active {
                     let wake = profile::Wake {
                         input_changed,
@@ -1037,6 +1137,12 @@ unsafe fn run_inner(window: bool, simulate_battery: bool) -> Result<(), String> 
             }
             if recorder.status.active {
                 recorder.settings(now, &cfg, autostart_enabled());
+            }
+            let previous = meter.video.requested;
+            meter.video.update(&mut screens, &cfg, engine.gpu.software);
+            if previous != meter.video.requested {
+                last_status = -10.0;
+                pacer = Pacer::default();
             }
             let updated = read_power();
             if recorder.status.active && (updated.on_battery != power.on_battery || updated.saver != power.saver) {
